@@ -1,0 +1,27 @@
+{
+  "model_type": "milk_skim",
+  "architectures": [
+    "SkimModel"
+  ],
+  "auto_map": {
+    "AutoConfig": "modeling_skim.SkimConfig",
+    "AutoModel": "modeling_skim.SkimModel"
+  },
+  "custom_pipelines": {
+    "automatic-speech-recognition": {
+      "impl": "modeling_skim.SkimPipeline",
+      "pt": [
+        "AutoModel"
+      ],
+      "type": "audio"
+    }
+  },
+  "quantization_config": {
+    "bits": 4,
+    "group_size": 128,
+    "mode": "symmetric",
+    "method": "R2a_Had128_GPTQ_W4_Emb4",
+    "packed_dtype": "uint8",
+    "hadamard_block": 128
+  }
+}

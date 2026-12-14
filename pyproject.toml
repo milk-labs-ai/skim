@@ -1,0 +1,32 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "milk-asr"
+version = "0.5.2"
+description = "Local English speech recognition and word timestamps with Milk Labs Skim"
+readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE.txt", "NOTICE.md"]
+requires-python = ">=3.11"
+dependencies = [
+  "torch==2.11.0", "torchaudio==2.11.0", "transformers==5.27.0",
+  "numpy>=2.0,<3", "soundfile==0.14.0", "soxr==0.5.0",
+  "safetensors>=0.6", "huggingface-hub>=1.0,<3", "zstandard==0.26.0"
+]
+
+[project.urls]
+Model = "https://huggingface.co/milk-labs/skim-0.5_cohere-transcribe-2.0-nano"
+Repository = "https://github.com/milk-labs-ai/skim"
+Issues = "https://github.com/milk-labs-ai/skim/issues"
+Demo = "https://huggingface.co/spaces/milk-labs/skim"
+
+[project.scripts]
+milk-asr = "milk_asr.cli:main"
+
+[tool.setuptools]
+packages = ["milk_asr"]
+
+[tool.setuptools.package-data]
+milk_asr = ["example.flac"]
