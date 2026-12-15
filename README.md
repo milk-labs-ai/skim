@@ -4,7 +4,7 @@
 
 **English speech recognition with word timestamps, running locally on CPU or CUDA.** Skim 0.5.2 is a 4-bit derivative of [Cohere Transcribe 2.0 Nano](https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano). It has 456 million parameters. The default SafeTensors weights take 289 MB on disk.
 
-[Try Skim in your browser](https://huggingface.co/spaces/milk-labs/skim) · [Model and weights](https://huggingface.co/milk-labs/skim-0.5_cohere-transcribe-2.0-nano) · [Notebook](Try-Skim.ipynb) · [Benchmarks](docs/evaluation.md)
+[Try Skim in your browser](https://huggingface.co/spaces/milk-labs/skim) · [Model and weights](https://huggingface.co/milk-labs/skim-0.5_cohere-transcribe-2.0-nano) · [Notebook](Try-Skim.ipynb) · [Benchmarks](docs/evaluation.md) · [How Skim got down to 220 MB](docs/research.md)
 
 The browser demo plays a sample immediately. To transcribe your own clip, choose a file up to 15 seconds long and select **Transcribe on device**. This downloads the model and processes your audio in the browser.
 
