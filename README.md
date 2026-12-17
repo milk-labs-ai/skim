@@ -79,6 +79,8 @@ python -m unittest discover -s tests
 python export_pipeline.py
 ```
 
+See [CPU encoder reuse](docs/encoder-reuse.md) for the source-only timestamp optimization and a benchmark you can run on your own recordings.
+
 The export script combines the loader modules into `modeling_skim.py` for Hugging Face. The optional `python tests/parity.py` test executes the [tagged Hub pipeline](https://huggingface.co/milk-labs/skim-0.5_cohere-transcribe-2.0-nano/blob/v0.5.2/modeling_skim.py) with `trust_remote_code=True`. Review the code before running it. The test compares the transcript and all 14 word intervals with the Python package.
 
 The [browser implementation](https://huggingface.co/spaces/milk-labs/skim/tree/main) includes the JavaScript source, WebAssembly kernels and a local smoke test. The [release manifest](https://huggingface.co/milk-labs/skim-0.5_cohere-transcribe-2.0-nano/resolve/v0.5.2/SHA256SUMS) lists hashes for the Hub files.

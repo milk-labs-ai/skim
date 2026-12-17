@@ -49,22 +49,15 @@ def read_audio(source):
 
 
 def align(m, proc, wav, text, mode):
-    x = next(m.parameters())
-    inputs, idx = rt._prepare_model_inputs(
-        proc, [wav], x.device, x.dtype, transcript_mode=mode
-    )
+    encoded = rt._encode_audio(m, proc, [wav], "en", mode, alignment=True)
+    return _align_encoded(m, proc, encoded, text)
+
+
+def _align_encoded(m, proc, encoded, text):
+    inputs, idx, enc = encoded
     if torch.is_tensor(idx):
         idx = idx.tolist()
     feat, mask = inputs["input_features"], inputs["attention_mask"]
-    cfg = m.config.alignment_head_config
-    enc = m.get_encoder()(
-        input_features=feat,
-        attention_mask=mask,
-        output_hidden_states=[
-            cfg.word_timestamp_layer + 1,
-            cfg.word_boundary_layer + 1,
-        ],
-    )
     logits = m.get_alignment_logits(enc, feat, mask)
     if logits.word_boundary_logits is None or logits.word_timestamp_logits is None:
         raise RuntimeError("Missing timing logits")
@@ -151,14 +144,24 @@ class Skim:
             raise ValueError("Use verbatim or clean")
         wav = read_audio(path)
         m, p = self.model, self.processor
-        g = rt.transcribe_batch(m, p, [wav], transcript_mode=mode)[0]
+        # Keep activations local to this request. A retry may change the
+        # transcript, but alignment still uses the same acoustic frames.
+        encoded = None
+        if timestamps and self.device == "cpu":
+            encoded = rt._encode_audio(m, p, [wav], "en", mode, alignment=True)
+            g = rt._decode_greedy(m, p, encoded, 1)[0]
+        else:
+            g = rt.transcribe_batch(m, p, [wav], transcript_mode=mode)[0]
         text = g["text"]
         second = policy.route(text, g["mean_logprob"])
         if second:
             text = policy.decode(m, p, [wav], mode, policy.BEAMS)[0]
         words = []
         if timestamps and text.strip():
-            words = align(m, p, wav, text, mode)["chunks"]
+            if encoded is None:
+                words = align(m, p, wav, text, mode)["chunks"]
+            else:
+                words = _align_encoded(m, p, encoded, text)["chunks"]
         return Transcript(
             text, words, g["mean_logprob"], "beam4" if second else "greedy"
         )
