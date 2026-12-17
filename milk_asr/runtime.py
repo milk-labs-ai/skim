@@ -381,25 +381,36 @@ def transcribe_batch(
     max_new_tokens: int = 448,
 ) -> list[dict[str, Any]]:
     """Return first-pass text and confidence for each recording."""
-    device = next(model.parameters()).device
-    dtype = next(model.parameters()).dtype
-    eos_id = getattr(model.config, "eos_token_id", None)
-    pad_id = getattr(model.config, "pad_token_id", None)
+    encoded = _encode_audio(model, processor, wavs, language, transcript_mode)
+    return _decode_greedy(model, processor, encoded, len(wavs), max_new_tokens)
 
-    mi, audio_chunk_index = _prepare_model_inputs(
-        processor,
-        wavs,
-        device=device,
-        dtype=dtype,
-        language=language,
-        transcript_mode=transcript_mode,
+
+def _encode_audio(model, processor, wavs, language, transcript_mode, *, alignment=False):
+    """Keep timing layers only when the caller will reuse them for alignment."""
+    x = next(model.parameters())
+    mi, indices = _prepare_model_inputs(
+        processor, wavs, x.device, x.dtype, language=language, transcript_mode=transcript_mode
     )
-    prompt_len = mi["decoder_input_ids"].shape[1]
-
-    enc_out = model.get_encoder()(
+    options = {}
+    if alignment:
+        cfg = model.config.alignment_head_config
+        options["output_hidden_states"] = [
+            cfg.word_timestamp_layer + 1,
+            cfg.word_boundary_layer + 1,
+        ]
+    enc = model.get_encoder()(
         input_features=mi["input_features"],
         attention_mask=mi.get("attention_mask"),
+        **options,
     )
+    return mi, indices, enc
+
+
+def _decode_greedy(model, processor, encoded, batch_size, max_new_tokens=448):
+    mi, audio_chunk_index, enc_out = encoded
+    prompt_len = mi["decoder_input_ids"].shape[1]
+    eos_id = getattr(model.config, "eos_token_id", None)
+    pad_id = getattr(model.config, "pad_token_id", None)
     out_g = model.generate(
         encoder_outputs=enc_out,
         attention_mask=mi.get("attention_mask"),
@@ -426,8 +437,8 @@ def transcribe_batch(
         if torch.is_tensor(audio_chunk_index)
         else audio_chunk_index
     )
-    texts = [[] for _ in wavs]
-    scores = [[] for _ in wavs]
+    texts = [[] for _ in range(batch_size)]
+    scores = [[] for _ in range(batch_size)]
     for idx, text, lp in zip(indices, greedy_chunks, mean_lp, strict=True):
         i = int(idx[0] if isinstance(idx, (list, tuple)) else idx)
         texts[i].append(text)
