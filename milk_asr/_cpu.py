@@ -100,6 +100,17 @@ def fold(model, path=""):
         return layer.eval()
     if isinstance(model, runtime.PackedQuantTiedLMHead):
         return _q4.head(model)
+    if (
+        path.startswith("alignment_head.")
+        and _amx.kernel() is not None
+        and not path.endswith(".classifier.")
+    ):
+        if type(model).__name__ == "CohereAsrV2EncoderCTCHead":
+            return _amx.AmxTimeHead(model).eval()
+        if isinstance(model, torch.nn.Conv1d):
+            return _amx.AmxConv1d(model).eval()
+        if isinstance(model, torch.nn.Linear):
+            return _amx.AmxLinear(model.weight, model.bias).eval()
     result = fork(model)
     for name, module in model.named_children():
         setattr(result, name, fold(module, f"{path}{name}."))

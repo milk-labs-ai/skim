@@ -146,3 +146,44 @@ class AmxLinear(torch.nn.Module):
         elif self.padded != self.out_features or mp != m:
             y = y.contiguous()
         return y.reshape(*shape, self.out_features)
+
+
+class AmxConv1d(torch.nn.Module):
+    """Conv1d over (batch, channels, time) as one product over time windows."""
+
+    def __init__(self, conv):
+        super().__init__()
+        if conv.groups != 1 or conv.stride != (1,) or conv.padding_mode != "zeros":
+            raise ValueError("Unsupported convolution")
+        self.kernel = conv.kernel_size[0]
+        self.dilation = conv.dilation[0]
+        self.padding = conv.padding[0]
+        if 2 * self.padding != self.dilation * (self.kernel - 1):
+            raise ValueError("Expected length-preserving padding")
+        self.channels = conv.in_channels
+        self.linear = AmxLinear(conv.weight.reshape(conv.out_channels, -1), conv.bias)
+        self.weight = conv.weight  # Read by callers for dtype only.
+
+    def forward(self, x):
+        b, c, t = x.shape
+        if self.kernel == 1:
+            rows = x.transpose(1, 2)
+        else:
+            p = torch.nn.functional.pad(x, (self.padding, self.padding))
+            sb, sc, st = p.stride()
+            # rows[b, t, c, j] = x[b, c, t + j * dilation - padding]
+            rows = p.as_strided((b, t, c, self.kernel), (sb, st, sc, self.dilation * st))
+            rows = rows.reshape(b, t, c * self.kernel)
+        return self.linear(rows).transpose(1, 2).contiguous()
+
+
+class AmxTimeHead(torch.nn.Module):
+    """A pointwise Conv1d applied to (batch, time, channels) states, as in the CTC head."""
+
+    def __init__(self, conv):
+        super().__init__()
+        self.linear = AmxLinear(conv.weight.reshape(conv.out_channels, -1), conv.bias)
+        self.weight = conv.weight  # Read by callers for dtype only.
+
+    def forward(self, hidden_states):
+        return self.linear(hidden_states)
