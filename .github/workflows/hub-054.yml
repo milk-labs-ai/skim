@@ -1,0 +1,53 @@
+name: Publish Skim 0.5.4 to Hugging Face
+on:
+  push:
+    branches: [publish/hub-054]
+permissions:
+  contents: read
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - run: |
+          sha256sum -c hub054.sha256
+          python -m pip install -q huggingface_hub==2.7.0
+      - name: Publish verified files and tag
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        run: |
+          python - <<'PY'
+          import hashlib, os, zipfile
+          from huggingface_hub import HfApi, CommitOperationAdd
+          if not os.environ.get("HF_TOKEN"):
+              raise SystemExit("Missing repository secret HF_TOKEN")
+          repo = "milk-labs/skim-0.5_cohere-transcribe-2.0-nano"
+          parent = "33159d7ec5284a3075a47be29774a5f22fca3b78"
+          tag = "v0.5.4"
+          api = HfApi()
+          with zipfile.ZipFile("Skim-0.5.4-Hub.zip") as z:
+              files = {n:z.read(n) for n in z.namelist() if not n.endswith("/")}
+          assert len(files)==14
+          sha = lambda b: hashlib.sha256(b).hexdigest()
+          assert sha(files["releases/milk_asr-0.5.4-py3-none-any.whl"])=="f1711a3158d2cf83e7fb089b7f8a59f820676b4ebca8b13858fb7dfaaf55b545"
+          sums = {line[66:]:line[:64] for line in files["SHA256SUMS"].decode().splitlines()}
+          assert all(sha(b)==sums[p] for p,b in files.items() if p!="SHA256SUMS")
+          head = api.model_info(repo).sha
+          if head == parent:
+              assert not any(t.name==tag for t in api.list_repo_refs(repo).tags)
+              ops = [CommitOperationAdd(path_in_repo=p,path_or_fileobj=b) for p,b in files.items()]
+              head = api.create_commit(repo_id=repo,operations=ops,parent_commit=parent,commit_message="Release Skim 0.5.4 with CPU and T4 batch transcription").oid
+          remote = {f.rfilename:f for f in api.model_info(repo,revision=head,files_metadata=True).siblings}
+          for p,b in files.items():
+              f=remote[p]
+              if f.lfs:
+                  assert f.lfs.sha256==sha(b),p
+              else:
+                  assert f.blob_id==hashlib.sha1(f"blob {len(b)}\0".encode()+b).hexdigest(),p
+          api.create_tag(repo,tag=tag,revision=head,exist_ok=True)
+          assert api.model_info(repo,revision=tag).sha==head==api.model_info(repo).sha
+          print("Verified 14 files and tag",head)
+          PY
