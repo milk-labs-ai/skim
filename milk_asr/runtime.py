@@ -371,6 +371,30 @@ def _prepare_model_inputs(
     return model_inputs, audio_chunk_index
 
 
+def chunk_info(processor, model, inputs, sequences, indices, texts, n, limit):
+    """Return per-chunk facts, excluding the decoder prompt and padded frames."""
+    prompt = inputs["decoder_input_ids"].shape[1]
+    eos = model.generation_config.eos_token_id
+    if eos is None:
+        eos = model.config.eos_token_id
+    ends = set(eos if isinstance(eos, (list, tuple)) else [eos])
+    ids = sequences[:, prompt:].tolist()
+    lengths = inputs["attention_mask"].sum(-1).tolist()
+    if indices is None:
+        indices = range(n)
+    elif torch.is_tensor(indices):
+        indices = indices.tolist()
+    grouped = [[] for _ in range(n)]
+    for row, text, tokens, length in zip(indices, texts, ids, lengths, strict=True):
+        index = int(row[0] if isinstance(row, (list, tuple)) else row)
+        frames = -(-int(length) // processor.subsampling_factor)
+        capped = len(tokens) >= limit and ends.isdisjoint(tokens[:limit])
+        grouped[index].append(dict(text=text, frames=frames, capped=capped))
+    if not all(grouped):
+        raise RuntimeError("Missing recognition chunk")
+    return grouped
+
+
 @torch.inference_mode()
 def transcribe_batch(
     model: nn.Module,
@@ -379,6 +403,8 @@ def transcribe_batch(
     language: str = "en",
     transcript_mode: str = "verbatim",
     max_new_tokens: int = 448,
+    *,
+    details: bool = False,
 ) -> list[dict[str, Any]]:
     """Return first-pass text and confidence for each recording."""
     device = next(model.parameters()).device
@@ -416,10 +442,25 @@ def transcribe_batch(
         clean_text(t)
         for t in processor.batch_decode(out_g.sequences, skip_special_tokens=True)
     ]
+    if details:
+        chunks = chunk_info(
+            processor,
+            model,
+            mi,
+            out_g.sequences,
+            audio_chunk_index,
+            greedy_chunks,
+            len(wavs),
+            max_new_tokens,
+        )
     if audio_chunk_index is None:
         return [
-            {"text": t, "mean_logprob": float(lp)}
-            for t, lp in zip(greedy_chunks, mean_lp, strict=True)
+            {
+                "text": t,
+                "mean_logprob": float(lp),
+                **({"chunks": chunks[i]} if details else {}),
+            }
+            for i, (t, lp) in enumerate(zip(greedy_chunks, mean_lp, strict=True))
         ]
     indices = (
         audio_chunk_index.tolist()
@@ -436,6 +477,7 @@ def transcribe_batch(
         {
             "text": clean_text(" ".join(ts)),
             "mean_logprob": float(np.mean(ls)) if ls else 0.0,
+            **({"chunks": chunks[i]} if details else {}),
         }
-        for ts, ls in zip(texts, scores, strict=True)
+        for i, (ts, ls) in enumerate(zip(texts, scores, strict=True))
     ]

@@ -1,0 +1,152 @@
+"""CPU inference with one cached projection per request."""
+
+from copy import copy
+import multiprocessing as mp
+import torch
+from . import policy, runtime
+from ._capture import Capture
+
+
+def run(model, proc, audio, timestamps):
+    view = Capture(model)
+    target = view if timestamps else model
+    first = runtime.transcribe_batch(target, proc, audio, details=True)
+    texts, routes = [], []
+    for wav, result in zip(audio, first, strict=True):
+        retry = None
+        if policy.needs_beam(result):
+            retry = policy.decode(
+                model, proc, [wav], "verbatim", policy.BEAMS, details=True
+            )[0]
+        text, source = policy.select(proc, result, retry)
+        texts.append(text)
+        routes.append(source)
+    if not timestamps:
+        return [(t, r, []) for t, r in zip(texts, routes, strict=True)]
+    enc, feat, mask = view.inputs
+    logits = model.get_alignment_logits(enc, feat, mask)
+    aligned = proc.align_word_timestamps(texts, logits, mask, language="en")
+    if any(a["alignment_error"] or a["unaligned_words"] for a in aligned):
+        raise RuntimeError(
+            "Incomplete word alignment. Inspect the recording or set timestamps=False."
+        )
+    return [(t, r, a["chunks"]) for t, r, a in zip(texts, routes, aligned, strict=True)]
+
+
+class OneProjection(torch.nn.Module):
+    """Local to one batch. A new encoder output invalidates the saved projection."""
+
+    def __init__(self, original):
+        super().__init__()
+        self.original = original
+        self.source = None
+        self.calls = 0
+        self.hits = 0
+
+    def forward(self, x):
+        self.calls += 1
+        if self.source is x:
+            self.hits += 1
+        else:
+            self.value = self.original(x)
+            self.source = x
+        return self.value
+
+
+def fork(module):
+    child = copy(module)
+    child._modules = module._modules.copy()
+    return child
+
+
+def projected(model):
+    target = fork(model)
+    target.model = fork(model.model)
+    target.model.multi_modal_projector = OneProjection(
+        model.model.multi_modal_projector
+    )
+    return target
+
+
+@torch.inference_mode()
+def fold(model):
+    """Copy only affected module branches. Keep release weights unchanged."""
+    if isinstance(model, runtime.PackedQuantLinear) and model.hadamard_block > 1:
+        w = model.dequantize(torch.float32)
+        block = model.hadamard_block
+        if w.shape[1] % block:
+            return model
+        # Original linear applies H to x before multiplying by W^T.
+        # The symmetric, block diagonal H can instead be applied to W once.
+        effective = runtime._apply_block_hadamard(w, block)
+        if model.inv_scale is not None:
+            effective.mul_(model.inv_scale)
+        layer = torch.nn.Linear(w.shape[1], w.shape[0], bias=False, device="meta")
+        layer.weight = torch.nn.Parameter(effective, requires_grad=False)
+        layer.bias = model.bias
+        return layer.eval()
+    result = fork(model)
+    for name, module in model.named_children():
+        setattr(result, name, fold(module))
+    return result
+
+
+@torch.inference_mode()
+def process(model, proc, xs, size=4, reuse=True, timestamps=True):
+    ids = sorted(range(len(xs)), key=lambda i: len(xs[i]))
+    output = [None] * len(ids)
+    for start in range(0, len(ids), size):
+        indices = ids[start : start + size]
+        target = projected(model) if reuse else model
+        result = run(target, proc, [xs[i] for i in indices], timestamps=timestamps)
+        for i, row in zip(indices, result, strict=True):
+            output[i] = row
+    return output
+
+
+def _init(model, processor, threads):
+    global _model, _proc
+    _model, _proc = model, processor
+    torch.set_num_threads(threads)
+
+
+def _batch(task):
+    items, timestamps = task
+    return list(
+        zip(
+            [i for i, _ in items],
+            process(
+                _model, _proc, [x for _, x in items], len(items), timestamps=timestamps
+            ),
+            strict=True,
+        )
+    )
+
+
+class QueueCPU:
+    def __init__(self, model, processor, workers=4, threads=1):
+        if torch.get_num_threads() != 1 or torch.cuda.is_initialized():
+            raise RuntimeError("Start with one torch thread and no CUDA context")
+        self.pool = mp.get_context("fork").Pool(
+            workers, _init, (model, processor, threads)
+        )
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.pool.terminate() if exc[0] else self.pool.close()
+        self.pool.join()
+
+    def run(self, xs, size=4, timestamps=True):
+        if size < 1:
+            raise ValueError("Batch size must be positive")
+        items = sorted(enumerate(xs), key=lambda pair: len(pair[1]))
+        batches = [
+            (items[j : j + size], timestamps) for j in range(0, len(items), size)
+        ]
+        output = [None] * len(items)
+        for batch in self.pool.imap_unordered(_batch, reversed(batches), chunksize=1):
+            for i, row in batch:
+                output[i] = row
+        return output
