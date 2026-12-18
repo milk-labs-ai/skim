@@ -29,4 +29,4 @@ milk-asr = "milk_asr.cli:main"
 packages = ["milk_asr"]
 
 [tool.setuptools.package-data]
-milk_asr = ["example.flac", "place.cpp", "q4.cpp", "amx.cpp", "fwht.h"]
+milk_asr = ["example.flac", "place.cpp", "q4.cpp", "amx.cpp", "sub.cpp", "fwht.h"]

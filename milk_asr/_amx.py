@@ -55,6 +55,7 @@ def kernel():
                     "-fPIC",
                     "-shared",
                     str(Path(__file__).with_name("amx.cpp")),
+                    str(Path(__file__).with_name("sub.cpp")),
                     "-o",
                     str(lib),
                 ],
@@ -73,6 +74,10 @@ def kernel():
     lib.amx_gemm.restype = ct.c_int
     lib.amx_gemm_q.argtypes = [ct.c_int] * 3 + [ct.c_void_p] * 5 + [ct.c_int]
     lib.amx_gemm_q.restype = ct.c_int
+    lib.sub_front.argtypes = [ct.c_int] * 4 + [ct.c_void_p] * 8
+    lib.sub_depthwise.argtypes = [ct.c_int] * 4 + [ct.c_void_p] * 5
+    lib.sub_mask_silu.argtypes = [ct.c_int] * 3 + [ct.c_void_p] * 2
+    lib.sub_front.restype = lib.sub_depthwise.restype = lib.sub_mask_silu.restype = ct.c_int
     if not lib.amx_init():
         return None
     return lib
@@ -95,17 +100,23 @@ def scratch(n):
 
 
 def factor(weight, scales):
-    """Return the integers q - 8 with weight == (q - 8) * scale per group, or None."""
+    """Return q, exact in BF16, with weight == q * scale per 128 inputs, or None.
+
+    For the 4-bit layers q holds the integers q - 8. A BF16 weight factors with
+    unit scales.
+    """
     n, k = weight.shape
-    if scales is None or k % GROUP or tuple(scales.shape) != (n, k // GROUP):
+    if k % GROUP:
+        return None
+    if scales is None:
+        scales = torch.ones(n, k // GROUP)
+    if tuple(scales.shape) != (n, k // GROUP):
         return None
     s = scales.float().repeat_interleave(GROUP, dim=1)
     q = torch.where(s != 0, weight / torch.where(s != 0, s, 1), 0)
-    if not torch.equal(q, q.round()) or q.abs().max() > 8:
+    if not torch.equal(q.bfloat16().float(), q) or not torch.equal(q * s, weight):
         return None
-    if not torch.equal(q * s, weight):
-        return None
-    return q
+    return q, scales.float()
 
 
 def split(weight):
@@ -123,7 +134,8 @@ class AmxLinear(torch.nn.Module):
     """y = x W^T + b, optionally rotating 128-wide blocks of x first.
 
     With `scales` (out x in / 128) of a 4-bit layer, the weight is stored as its
-    integers when it factors exactly. Otherwise it is stored as BF16 parts.
+    integers when it factors exactly, and a BF16 weight is stored as is with unit
+    scales. Otherwise it is stored as BF16 parts.
     """
 
     def __init__(self, weight, bias, hadamard=0, scales=None):
@@ -140,9 +152,10 @@ class AmxLinear(torch.nn.Module):
             self.bias = torch.nn.functional.pad(bias.float(), (0, pad))
         self.hadamard = hadamard
         self.lib = kernel()
-        q = factor(weight, scales)
+        factored = factor(weight, scales)
         self.scales = None
-        if q is not None:
+        if factored is not None:
+            q, scales = factored
             q = torch.nn.functional.pad(q, (0, 0, 0, pad))
             self.packed = (
                 q.bfloat16().view(self.padded // 16, 16, k // 2, 2)

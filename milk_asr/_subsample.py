@@ -5,11 +5,18 @@ first layer and the 256-group depthwise layers are much slower there than the
 matrix products around them. This module computes the same layers, masks and
 activations in channels-last order. Results differ from the stock module only
 by FP32 rounding.
+
+With the AMX kernel, compiled loops run the 3x3 layers (sub.cpp) and AMX tiles run
+the pointwise layers and the output projection, whose BF16 release weights are
+exact in one part. The output projection's inputs are reordered to read
+channels-last rows without a transpose.
 """
 
 import torch
 import torch.nn.functional as F
 from torch import nn
+
+from . import _amx
 
 
 class ChannelsLastSubsampler(nn.Module):
@@ -55,6 +62,84 @@ class ChannelsLastSubsampler(nn.Module):
             else:
                 self.rest.append(layer)
         self.linear = original.linear
+        self.fast = self._compiled(layers)
+
+    def _compiled(self, layers):
+        """Kernel operands, or None when the layout differs from the release's."""
+        lib = _amx.kernel()
+        c = self.channels
+        if lib is None or c % 16 or self.linear.in_features % c:
+            return None
+        silu = lambda m: self.inplace(m)
+        depthwise = lambda m: (
+            isinstance(m, nn.Conv2d)
+            and m.in_channels == m.out_channels == m.groups == c
+            and m.kernel_size == (3, 3)
+            and m.stride == (2, 2)
+            and m.padding == (1, 1)
+            and m.dilation == (1, 1)
+            and m.bias is not None
+        )
+        pointwise = lambda m: (
+            isinstance(m, nn.Conv2d)
+            and m.in_channels == m.out_channels == c
+            and m.kernel_size == (1, 1)
+            and m.stride == (1, 1)
+            and m.groups == 1
+        )
+        rest = layers[1:]
+        if layers[0].bias is None or not rest or not silu(rest[0]) or (len(rest) - 1) % 3:
+            return None
+        stages = []
+        for i in range(1, len(rest), 3):
+            dw, pw, act = rest[i : i + 3]
+            if not (depthwise(dw) and pointwise(pw) and silu(act)):
+                return None
+            taps = dw.weight.detach().reshape(c, 9).t().float().contiguous()
+            proj = _amx.AmxLinear(pw.weight.detach().reshape(c, c), pw.bias)
+            stages.append((dw, taps, dw.bias.detach().float().contiguous(), proj))
+        width = self.linear.in_features // c
+        # Stock rows are (channel, freq). Channels-last rows are (freq, channel).
+        weight = self.linear.weight.detach().reshape(-1, c, width).transpose(1, 2)
+        out = _amx.AmxLinear(weight.reshape(-1, c * width), self.linear.bias)
+        first = self.first_weight.float().contiguous(), self.first_bias.detach().float().contiguous()
+        return lib, first, stages, width, out
+
+    def _forward_compiled(self, x, lengths):
+        lib, (w1, b1), stages, width, out = self.fast
+        b, t, f = x.shape
+        c = self.channels
+        x = x.contiguous()
+        len1 = self.original._get_output_length(lengths, self.first)
+        dw, taps, bias, proj = stages[0]
+        len2 = self.original._get_output_length(len1, dw)
+        t1, f1 = (t - 1) // 2 + 1, (f - 1) // 2 + 1
+        t2, f2 = (t1 - 1) // 2 + 1, (f1 - 1) // 2 + 1
+        h = torch.empty(b, t2, f2, c)
+        n1 = len1.to(torch.int32).contiguous()
+        n2 = len2.to(torch.int32).contiguous()
+        ok = lib.sub_front(
+            b, t, f, c, x.data_ptr(), n1.data_ptr(), n2.data_ptr(),
+            w1.data_ptr(), b1.data_ptr(), taps.data_ptr(), bias.data_ptr(), h.data_ptr(),
+        )
+        lengths, rows, freq = len2, t2, f2
+        for i, (dw, taps, bias, proj) in enumerate(stages):
+            if i:
+                lengths = self.original._get_output_length(lengths, dw)
+                n = lengths.to(torch.int32).contiguous()
+                rows, freq = (rows - 1) // 2 + 1, (freq - 1) // 2 + 1
+                nxt = torch.empty(b, rows, freq, c)
+                ok = ok and lib.sub_depthwise(
+                    b, h.shape[1], h.shape[2], c, h.data_ptr(), n.data_ptr(),
+                    taps.data_ptr(), bias.data_ptr(), nxt.data_ptr(),
+                )
+                h = nxt
+            n = lengths.to(torch.int32).contiguous()
+            h = proj(h.view(-1, c)).view(b, rows, freq, c)
+            ok = ok and lib.sub_mask_silu(b, rows, freq * c, h.data_ptr(), n.data_ptr())
+        if not ok or freq != width:
+            raise RuntimeError("Subsampling kernel rejected its inputs")
+        return out(h.view(b, rows, freq * c))
 
     @staticmethod
     def inplace(layer):
@@ -77,6 +162,8 @@ class ChannelsLastSubsampler(nn.Module):
             return self.original(input_features, attention_mask)
         x = input_features * attention_mask[:, :, None].to(input_features.dtype)
         lengths = attention_mask.sum(-1)
+        if self.fast is not None:
+            return self._forward_compiled(x, lengths)
         h = self._conv1(x)
         lengths = self.original._get_output_length(lengths, self.first)
         h *= (torch.arange(h.shape[2]) < lengths[:, None])[:, None, :, None]
