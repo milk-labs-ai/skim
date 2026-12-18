@@ -88,13 +88,13 @@ def fold(model, path=""):
             and _q4.usable(model)
         ):
             # Exact weight parts on AMX tiles. The rotation moves back to the input.
-            return _amx.AmxLinear(w, model.bias, block).eval()
+            return _amx.AmxLinear(w, model.bias, block, model.scales).eval()
         if path.startswith("model.decoder.") and _q4.usable(model):
             # Decoding steps stream the packed bytes. Larger inputs, such as the
             # prompt and encoder states, use exact weights on AMX or `effective`.
             wide = None
             if _amx.kernel() is not None:
-                wide = _amx.AmxLinear(w, model.bias, block).eval()
+                wide = _amx.AmxLinear(w, model.bias, block, model.scales).eval()
             return _q4.Q4Linear(
                 model.qweight, model.scales, effective, model.bias, block, wide
             ).eval()
@@ -105,7 +105,7 @@ def fold(model, path=""):
     if isinstance(model, runtime.PackedQuantTiedLMHead):
         wide = None
         if _amx.kernel() is not None:
-            wide = lambda w, b, h: _amx.AmxLinear(w, b, h).eval()
+            wide = lambda w, b, h, s: _amx.AmxLinear(w, b, h, s).eval()
         return _q4.head(model, wide)
     if (
         path.startswith("alignment_head.")

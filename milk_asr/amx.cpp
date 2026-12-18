@@ -188,3 +188,89 @@ extern "C" int amx_gemm(int Mp, int N, int K, const uint16_t* A,
   _tile_release();
   return 1;
 }
+
+namespace {
+
+// One group of one 16- or 32-row by 32-column block, added to C.
+template <int MB>
+inline void qgroup(int K, int N, int n, int m, int g, const uint16_t* A,
+                   size_t aplane, const uint16_t* B, const float* S,
+                   const float* bias, float* C) {
+  alignas(64) float t[2 * MB][16][16];
+  const uint16_t* b0 = B + (size_t)(n / 16) * K * 16;
+  const uint16_t* b1 = b0 + (size_t)K * 16;
+  _tile_zero(0);
+  _tile_zero(1);
+  if (MB == 2) {
+    _tile_zero(2);
+    _tile_zero(3);
+  }
+  for (int k = 128 * g; k < 128 * g + 128; k += 32) {
+    _tile_loadd(6, b0 + (size_t)k * 16, 64);
+    _tile_loadd(7, b1 + (size_t)k * 16, 64);
+    for (int l = 0; l < 3; ++l) {
+      const uint16_t* a = A + l * aplane + (size_t)m * K + (size_t)k * 16;
+      _tile_loadd(4, a, 64);
+      if (MB == 2) _tile_loadd(5, a + 16 * (size_t)K, 64);
+      _tile_dpbf16ps(0, 4, 6);
+      _tile_dpbf16ps(1, 4, 7);
+      if (MB == 2) {
+        _tile_dpbf16ps(2, 5, 6);
+        _tile_dpbf16ps(3, 5, 7);
+      }
+    }
+  }
+  _tile_stored(0, t[0], 64);
+  _tile_stored(1, t[1], 64);
+  if (MB == 2) {
+    _tile_stored(2, t[2], 64);
+    _tile_stored(3, t[3], 64);
+  }
+  const __m512 s[2] = {_mm512_loadu_ps(S + (size_t)g * N + n),
+                       _mm512_loadu_ps(S + (size_t)g * N + n + 16)};
+  __m512 b[2] = {_mm512_setzero_ps(), _mm512_setzero_ps()};
+  if (g == 0 && bias) {
+    b[0] = _mm512_loadu_ps(bias + n);
+    b[1] = _mm512_loadu_ps(bias + n + 16);
+  }
+  float* c = C + (size_t)m * N + n;
+  for (int h = 0; h < MB; ++h)
+    for (int r = 0; r < 16; ++r)
+      for (int j = 0; j < 2; ++j) {
+        float* at = c + (size_t)(16 * h + r) * N + 16 * j;
+        __m512 prior = g == 0 ? b[j] : _mm512_loadu_ps(at);
+        _mm512_storeu_ps(at, _mm512_fmadd_ps(_mm512_load_ps(t[2 * h + j][r]),
+                                             s[j], prior));
+      }
+}
+
+}  // namespace
+
+// C[Mp,N] = bias + A * W^T for 4-bit release weights W = (q - 8) * S, group 128.
+// B holds the integers q - 8 as BF16, blocked [N/16][K/2][16][2], so a single part
+// is exact and each tile product needs only the three activation limbs. Tiles sum
+// one 128-wide group exactly up to FP32 accumulation, then each column's sum is
+// scaled by its FP32 scale and added to C. S: FP32 [K/128][N].
+// For each row block and group, the activation tiles stay in L1 while the columns
+// of an nc-wide chunk pass over them.
+extern "C" int amx_gemm_q(int Mp, int N, int K, const uint16_t* A,
+                           const uint16_t* B, const float* S, const float* bias,
+                           float* C, int nc) {
+  if (Mp % 16 || N % 32 || K % 128 || nc % 32 || nc < 32) return 0;
+  configure();
+  const size_t aplane = (size_t)Mp * K;
+  for (int n0 = 0; n0 < N; n0 += nc) {
+    const int n1 = n0 + nc < N ? n0 + nc : N;
+    int m = 0;
+    for (; m + 32 <= Mp; m += 32)
+      for (int g = 0; g < K / 128; ++g)
+        for (int n = n0; n < n1; n += 32)
+          qgroup<2>(K, N, n, m, g, A, aplane, B, S, bias, C);
+    if (m < Mp)
+      for (int g = 0; g < K / 128; ++g)
+        for (int n = n0; n < n1; n += 32)
+          qgroup<1>(K, N, n, m, g, A, aplane, B, S, bias, C);
+  }
+  _tile_release();
+  return 1;
+}

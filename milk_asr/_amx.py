@@ -1,10 +1,14 @@
 """Encoder matrix products with AMX BF16 tiles at FP32-level accuracy.
 
-The release's 4-bit weights, (q - 8) * scale with FP16 scales, split exactly into
-two BF16 parts. FP32 activations split into three BF16 limbs. AMX multiplies BF16
-pairs exactly and accumulates in FP32. Keeping the five largest of the six limb and
-part products leaves an omitted term below FP32 rounding, so results differ from an
-FP32 matrix product only by rounding order.
+FP32 activations split into three BF16 limbs. AMX multiplies BF16 pairs exactly
+and accumulates in FP32. The release's 4-bit weights are (q - 8) * scale with FP16
+scales per 128 inputs. The integers q - 8 are exact in BF16, so tiles sum each group
+with the three limbs and the kernel scales the group sums in FP32. Results differ
+from an FP32 matrix product only by rounding order.
+
+Weights without that form, such as the BF16 alignment heads, use BF16 parts of the
+weight instead: one part if exact, else two, keeping the five largest of the six
+limb and part products. The omitted term is below FP32 rounding.
 """
 
 import ctypes as ct
@@ -20,6 +24,8 @@ from . import _q4, runtime
 # Grouped by weight part so each part's tiles load once per K step.
 PAIRS = {2: ((0, 0), (1, 0), (2, 0), (1, 1), (0, 1)), 1: ((0, 0), (1, 0), (2, 0))}
 KC, MC = 768, 192
+NC = 512
+GROUP = 128
 
 
 @lru_cache(maxsize=1)
@@ -65,6 +71,8 @@ def kernel():
         [ct.c_int] * 3 + [ct.c_void_p] * 2 + [ct.c_int] + [ct.c_void_p] * 3 + [ct.c_int] * 2
     )
     lib.amx_gemm.restype = ct.c_int
+    lib.amx_gemm_q.argtypes = [ct.c_int] * 3 + [ct.c_void_p] * 5 + [ct.c_int]
+    lib.amx_gemm_q.restype = ct.c_int
     if not lib.amx_init():
         return None
     return lib
@@ -86,6 +94,20 @@ def scratch(n):
     return _scratch[0]
 
 
+def factor(weight, scales):
+    """Return the integers q - 8 with weight == (q - 8) * scale per group, or None."""
+    n, k = weight.shape
+    if scales is None or k % GROUP or tuple(scales.shape) != (n, k // GROUP):
+        return None
+    s = scales.float().repeat_interleave(GROUP, dim=1)
+    q = torch.where(s != 0, weight / torch.where(s != 0, s, 1), 0)
+    if not torch.equal(q, q.round()) or q.abs().max() > 8:
+        return None
+    if not torch.equal(q * s, weight):
+        return None
+    return q
+
+
 def split(weight):
     """Return exact BF16 parts of an FP32 weight, or None if two parts cannot hold it."""
     hi = weight.bfloat16()
@@ -98,18 +120,40 @@ def split(weight):
 
 
 class AmxLinear(torch.nn.Module):
-    """y = x W^T + b, optionally rotating 128-wide blocks of x first."""
+    """y = x W^T + b, optionally rotating 128-wide blocks of x first.
 
-    def __init__(self, weight, bias, hadamard=0):
+    With `scales` (out x in / 128) of a 4-bit layer, the weight is stored as its
+    integers when it factors exactly. Otherwise it is stored as BF16 parts.
+    """
+
+    def __init__(self, weight, bias, hadamard=0, scales=None):
         super().__init__()
         n, k = weight.shape
         if k % 128 if hadamard > 1 else k % 32:
             raise ValueError("Unsupported input width")
-        parts = split(weight.float())
-        if parts is None:
-            raise ValueError("Weight is not exactly representable")
+        weight = weight.float()
         self.in_features, self.out_features = k, n
         self.padded = -(-n // 32) * 32
+        pad = self.padded - n
+        self.bias = None
+        if bias is not None:
+            self.bias = torch.nn.functional.pad(bias.float(), (0, pad))
+        self.hadamard = hadamard
+        self.lib = kernel()
+        q = factor(weight, scales)
+        self.scales = None
+        if q is not None:
+            q = torch.nn.functional.pad(q, (0, 0, 0, pad))
+            self.packed = (
+                q.bfloat16().view(self.padded // 16, 16, k // 2, 2)
+                .permute(0, 2, 1, 3).contiguous().view(torch.int16)
+            )
+            # [K/128][N]: one group's scales for 32 columns are contiguous.
+            self.scales = torch.nn.functional.pad(scales.float(), (0, 0, 0, pad)).t().contiguous()
+            return
+        parts = split(weight)
+        if parts is None:
+            raise ValueError("Weight is not exactly representable")
         blocks = []
         for part in parts:
             if self.padded != n:
@@ -120,11 +164,6 @@ class AmxLinear(torch.nn.Module):
             )
         self.packed = torch.stack(blocks).view(torch.int16)
         self.pairs = torch.tensor(PAIRS[len(parts)], dtype=torch.uint8).flatten()
-        self.bias = None
-        if bias is not None:
-            self.bias = torch.nn.functional.pad(bias.float(), (0, self.padded - n))
-        self.hadamard = hadamard
-        self.lib = kernel()
 
     def forward(self, x):
         shape = x.shape[:-1]
@@ -140,19 +179,18 @@ class AmxLinear(torch.nn.Module):
             rows.data_ptr(), limbs.data_ptr(),
         )
         out = torch.empty(mp, self.padded)
-        ok = ok and self.lib.amx_gemm(
-            mp,
-            self.padded,
-            k,
-            limbs.data_ptr(),
-            self.packed.data_ptr(),
-            len(self.pairs) // 2,
-            self.pairs.data_ptr(),
-            self.bias.data_ptr() if self.bias is not None else None,
-            out.data_ptr(),
-            KC,
-            MC,
-        )
+        bias = self.bias.data_ptr() if self.bias is not None else None
+        if ok and self.scales is not None:
+            ok = self.lib.amx_gemm_q(
+                mp, self.padded, k, limbs.data_ptr(), self.packed.data_ptr(),
+                self.scales.data_ptr(), bias, out.data_ptr(), NC,
+            )
+        elif ok:
+            ok = self.lib.amx_gemm(
+                mp, self.padded, k, limbs.data_ptr(), self.packed.data_ptr(),
+                len(self.pairs) // 2, self.pairs.data_ptr(), bias, out.data_ptr(),
+                KC, MC,
+            )
         if not ok:
             raise RuntimeError("AMX kernel rejected its inputs")
         y = out[:m, : self.out_features]
@@ -217,7 +255,8 @@ class FeedForward(torch.nn.Module):
         bias = None
         if gate.bias is not None or up.bias is not None:
             bias = torch.cat([gate.bias, up.bias])
-        self.gate_up = AmxLinear(weight, bias, gate.hadamard_block)
+        scales = torch.cat([gate.scales, up.scales])
+        self.gate_up = AmxLinear(weight, bias, gate.hadamard_block, scales)
         self.down = down
         self.act_fn = original.act_fn
 
@@ -277,7 +316,8 @@ def fuse_projections(layers):
         )
     else:
         bias = None
-    shared = Shared(AmxLinear(weight, bias, layers[0].hadamard_block).eval())
+    scales = torch.cat([l.scales for l in layers])
+    shared = Shared(AmxLinear(weight, bias, layers[0].hadamard_block, scales).eval())
     out, start = [], 0
     for i, l in enumerate(layers):
         out.append(Slice(shared, start, start + l.out_features, i == len(layers) - 1))

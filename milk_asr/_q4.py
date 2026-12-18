@@ -127,5 +127,5 @@ def head(lm, wide=None):
         dense,
         lm.bias,
         0,
-        wide(dense, lm.bias, 0) if wide else None,
+        wide(dense, lm.bias, 0, shared.scales) if wide else None,
     ).eval()
