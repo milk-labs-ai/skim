@@ -1,0 +1,6 @@
+skim/
+one/
+.venv-*/
+*.parquet
+*.so
+__pycache__/
