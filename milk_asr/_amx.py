@@ -56,6 +56,7 @@ def kernel():
                     "-shared",
                     str(Path(__file__).with_name("amx.cpp")),
                     str(Path(__file__).with_name("sub.cpp")),
+                    str(Path(__file__).with_name("block.cpp")),
                     "-o",
                     str(lib),
                 ],
@@ -82,6 +83,8 @@ def kernel():
     lib.sub_depthwise.argtypes = [ct.c_int] * 4 + [ct.c_void_p] * 5
     lib.sub_mask_silu.argtypes = [ct.c_int] * 3 + [ct.c_void_p] * 2
     lib.sub_front.restype = lib.sub_depthwise.restype = lib.sub_mask_silu.restype = ct.c_int
+    lib.block_conv.argtypes = [ct.c_int] * 4 + [ct.c_void_p] * 8
+    lib.block_conv.restype = ct.c_int
     if not lib.amx_init():
         return None
     return lib
@@ -374,6 +377,75 @@ def fuse_projections(layers):
     return out
 
 
+class Convolution(torch.nn.Module):
+    """Conformer convolution module: two AMX products around one compiled pass.
+
+    `pointwise1` and `pointwise2` are the folded pointwise products (AmxLinear).
+    The pass between them computes GLU, the frame mask, the depthwise convolution,
+    batch norm and SiLU on channels-last rows, so no transposed copy is made.
+    """
+
+    def __init__(self, original, pointwise1, pointwise2):
+        super().__init__()
+        dw, bn = original.depthwise_conv, original.norm
+        c = dw.in_channels
+        self.channels, self.kernel = c, dw.kernel_size[0]
+        self.pointwise1, self.pointwise2 = pointwise1, pointwise2
+        self.taps = dw.weight.detach().reshape(c, self.kernel).t().float().contiguous()
+        self.bias = None if dw.bias is None else dw.bias.detach().float().contiguous()
+        # torch's inference batch norm: x * (weight / sqrt(var + eps)) + (bias - mean * that)
+        scale = bn.weight.detach().float() / torch.sqrt(bn.running_var.float() + bn.eps)
+        self.scale = scale.contiguous()
+        self.shift = (bn.bias.detach().float() - bn.running_mean.float() * scale).contiguous()
+        self.lib = kernel()
+
+    @staticmethod
+    def usable(original, pointwise1, pointwise2):
+        dw, bn = getattr(original, "depthwise_conv", None), getattr(original, "norm", None)
+        act = getattr(original, "activation", None)
+        return (
+            kernel() is not None
+            and isinstance(pointwise1, AmxLinear)
+            and isinstance(pointwise2, AmxLinear)
+            and isinstance(dw, torch.nn.Conv1d)
+            and dw.groups == dw.in_channels == dw.out_channels
+            and dw.in_channels % 16 == 0
+            and dw.stride == (1,)
+            and dw.dilation == (1,)
+            and dw.padding_mode == "zeros"
+            and dw.kernel_size[0] % 2 == 1
+            and dw.padding == ((dw.kernel_size[0] - 1) // 2,)
+            and isinstance(bn, torch.nn.BatchNorm1d)
+            and bn.track_running_stats
+            and bn.affine
+            and (isinstance(act, torch.nn.SiLU) or type(act).__name__ == "SiLUActivation")
+            and pointwise1.out_features == 2 * dw.in_channels
+            and pointwise2.in_features == dw.in_channels
+        )
+
+    def forward(self, hidden_states, attention_mask=None):
+        b, t, _ = hidden_states.shape
+        c = self.channels
+        h = self.pointwise1(hidden_states)
+        if attention_mask is None:
+            keep = torch.ones(b, t, dtype=torch.uint8)
+        else:
+            # Stock: frames with no valid position along dim 2 are zeroed.
+            valid = attention_mask if attention_mask.dtype == torch.bool else attention_mask == 0.0
+            keep = valid.any(dim=2).reshape(b, t).to(torch.uint8).contiguous()
+        h = h.contiguous()
+        tmp = torch.empty(b, t, c)
+        mid = torch.empty(b, t, c)
+        ok = self.lib.block_conv(
+            b, t, c, self.kernel, h.data_ptr(), keep.data_ptr(), self.taps.data_ptr(),
+            self.bias.data_ptr() if self.bias is not None else None,
+            self.scale.data_ptr(), self.shift.data_ptr(), tmp.data_ptr(), mid.data_ptr(),
+        )
+        if not ok:
+            raise RuntimeError("Convolution kernel rejected its inputs")
+        return self.pointwise2(mid)
+
+
 def rms_norm(module):
     return type(module).__name__.endswith("RMSNorm") and hasattr(module, "variance_epsilon")
 
@@ -392,6 +464,10 @@ def absorb_norms(block):
         if isinstance(ff, FeedForward) and rms_norm(getattr(block, norm, None)):
             ff.gate_up.absorb_norm(getattr(block, norm))
             setattr(block, norm, torch.nn.Identity())
+    conv = getattr(block, "conv", None)
+    if isinstance(conv, Convolution) and rms_norm(getattr(block, "norm_conv", None)):
+        conv.pointwise1.absorb_norm(block.norm_conv)
+        block.norm_conv = torch.nn.Identity()
     q = getattr(getattr(block, "self_attn", None), "q_proj", None)
     if isinstance(q, Slice) and rms_norm(getattr(block, "norm_self_att", None)):
         q.shared.linear.absorb_norm(block.norm_self_att)

@@ -137,6 +137,11 @@ def fold(model, path=""):
         result.q_proj, result.k_proj, result.v_proj = _amx.fuse_projections(
             [model.q_proj, model.k_proj, model.v_proj]
         )
+    if kind == "CohereAsrV2EncoderConvolutionModule" and path.startswith("model.encoder."):
+        pw1 = getattr(result.pointwise_conv1, "proj", None)
+        pw2 = getattr(result.pointwise_conv2, "proj", None)
+        if _amx.Convolution.usable(model, pw1, pw2):
+            return _amx.Convolution(model, pw1, pw2).eval()
     if kind == "CohereAsrV2EncoderBlock" and path.startswith("model.encoder."):
         _amx.absorb_norms(result)
     if kind == "CohereAsrV2EncoderSubsamplingConv2D":
