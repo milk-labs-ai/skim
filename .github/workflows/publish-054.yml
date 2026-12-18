@@ -1,0 +1,22 @@
+name: Publish verified Skim 0.5.4 wheel
+on:
+  push:
+    branches: [publish/skim-054]
+permissions:
+  contents: write
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Verify and attach release artifacts
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd releases
+          echo "f1711a3158d2cf83e7fb089b7f8a59f820676b4ebca8b13858fb7dfaaf55b545  milk_asr-0.5.4-py3-none-any.whl" > SHA256SUMS
+          sha256sum --check SHA256SUMS
+          gh release create v0.5.4 milk_asr-0.5.4-py3-none-any.whl SHA256SUMS --target 850cac189c20bf496f07a193a7d11fcfb08514d1 --title "Skim 0.5.4 – CPU and Tesla T4 batch inference" --notes-file notes.md
