@@ -1,0 +1,61 @@
+name: Reconcile Skim notice checksum on Hub main
+on:
+  push:
+    branches: [publish/hub-notice]
+    paths: [.github/workflows/hub-notice.yml]
+permissions:
+  contents: read
+jobs:
+  notice:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 478662c7eab677896a166afac681a4a1a4de60d8
+          persist-credentials: false
+      - run: |
+          echo '2101cb76d7873d86e308a17ad54ff363ce0f8232740c2dd81fa2846e152a80fe  NOTICE.md' | sha256sum -c -
+          python -m pip install -q huggingface_hub==2.7.0
+      - name: Update one NOTICE.md checksum and verify all other files and tags
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        run: |
+          python -P - <<'PY'
+          import hashlib, pathlib
+          from huggingface_hub import HfApi, CommitOperationAdd
+          repo = "milk-labs/skim-0.5_cohere-transcribe-2.0-nano"
+          parent = "c75f9c21529b7eee3ec10307eb1d29f31b2abc89"
+          path = "NOTICE.md"
+          data = pathlib.Path(path).read_bytes()
+          assert hashlib.sha256(data).hexdigest() == "2101cb76d7873d86e308a17ad54ff363ce0f8232740c2dd81fa2846e152a80fe"
+          api = HfApi()
+          def tags():
+              return {r.name:r.target_commit for r in api.list_repo_refs(repo).tags}
+          def files(rev):
+              return {f.rfilename:f.blob_id for f in api.model_info(repo,revision=rev,files_metadata=True).siblings}
+          old_tags = tags()
+          before = files(parent)
+          tag = "f53d1219ab322cffc949e7c2755471ad3290bd77"
+          assert api.model_info(repo).sha == parent and old_tags["v0.5.4"] == tag
+          def read(name,ref):
+              return pathlib.Path(api.hf_hub_download(repo_id=repo,filename=name,revision=ref)).read_bytes()
+          manifest = "SHA256SUMS"
+          assert read(path,parent) == data
+          old = read(manifest,parent)
+          assert old == read(manifest,tag)
+          assert hashlib.sha256(old).hexdigest()=="5b81c7e3a04832e1dd01ed1748936c151b28f48ac5bebf05a2d4ab6dcc1ecdba"
+          entry = lambda payload: hashlib.sha256(payload).hexdigest().encode()+b"  NOTICE.md"
+          previous = entry(read(path,tag))
+          assert old.count(previous) == 1 and previous in old.splitlines()
+          updated = old.replace(previous,entry(data),1)
+          assert sum(a!=b for a,b in zip(old.splitlines(),updated.splitlines(),strict=True)) == 1
+          oid = api.create_commit(repo_id=repo,revision="main",parent_commit=parent,
+              operations=[CommitOperationAdd(path_in_repo=manifest,path_or_fileobj=updated)],
+              commit_message="Refresh only the NOTICE.md checksum on main").oid
+          before[manifest] = hashlib.sha1(b"blob "+str(len(updated)).encode()+bytes([0])+updated).hexdigest()
+          assert read(manifest,oid) == updated and read(path,oid) == data
+          assert files(oid) == before and tags() == old_tags
+          assert api.model_info(repo).sha == oid
+          print("Verified NOTICE.md checksum only, tags unchanged",oid)
+          PY
