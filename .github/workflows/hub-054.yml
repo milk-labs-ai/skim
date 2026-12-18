@@ -27,7 +27,16 @@ jobs:
           repo = "milk-labs/skim-0.5_cohere-transcribe-2.0-nano"
           parent = "33159d7ec5284a3075a47be29774a5f22fca3b78"
           tag = "v0.5.4"
-          api = HfApi()
+          token = os.environ["HF_TOKEN"].strip()
+          if not token.startswith("hf_") or not token[3:].isalnum():
+              raise SystemExit("Invalid secret format. Save just the raw token.")
+          api = HfApi(token=token)
+          try:
+              identity = api.whoami()
+          except Exception as exc:
+              status = getattr(getattr(exc,"response",None),"status_code",None)
+              raise SystemExit(f"Account authentication failed ({status})") from None
+          print("Account authenticated. Milk Labs membership:", any(o["name"]=="milk-labs" for o in identity.get("orgs",[])))
           with zipfile.ZipFile("Skim-0.5.4-Hub.zip") as z:
               files = {n:z.read(n) for n in z.namelist() if not n.endswith("/")}
           assert len(files)==14
