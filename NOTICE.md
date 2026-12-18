@@ -1,8 +1,8 @@
 # Attribution and changes
 
-Milk Labs prepared Skim 0.5 from Michael Corrigan’s R2a W4 quantization of [CohereLabs/cohere-transcribe-2.0-nano](https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano/tree/5c711e69110b7a9759876fe2e1ad4d831ab7bdc8). The upstream model lists Apache License 2.0. A copy is included in LICENSE.txt. Cohere is credited as the upstream developer. This is an independent derivative.
+Milk Labs prepared Skim 0.5 from its own R2a W4 quantization of [CohereLabs/cohere-transcribe-2.0-nano](https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano/tree/5c711e69110b7a9759876fe2e1ad4d831ab7bdc8). The upstream model lists Apache License 2.0. A copy is included in LICENSE.txt. Cohere is credited as the upstream developer. This is an independent derivative.
 
-Michael Corrigan produced the 4-bit R2a checkpoint. Milk Labs packaged the frozen weights with reversible storage, confidence-gated decoding, and a local Python API and CLI. The name and wrapper changed from P9 Compact. The stored weight payload is unchanged. The optional larger-model fallback is excluded.
+Milk Labs produced the 4-bit R2a checkpoint. Milk Labs packaged the frozen weights with reversible storage, confidence-gated decoding, and a local Python API and CLI. The name and wrapper changed from P9 Compact. The stored weight payload is unchanged. The optional larger-model fallback is excluded.
 
 ## License and third-party materials
 
