@@ -68,6 +68,10 @@ def kernel():
     lib.amx_init.restype = ct.c_int
     lib.amx_prep.argtypes = [ct.c_int] * 3 + [ct.c_long] + [ct.c_int] * 2 + [ct.c_void_p] * 2
     lib.amx_prep.restype = ct.c_int
+    lib.amx_prep_ex.argtypes = (
+        [ct.c_int] * 3 + [ct.c_long] + [ct.c_int] * 2 + [ct.c_void_p] * 2 + [ct.c_float, ct.c_void_p]
+    )
+    lib.amx_prep_ex.restype = ct.c_int
     lib.amx_gemm.argtypes = (
         [ct.c_int] * 3 + [ct.c_void_p] * 2 + [ct.c_int] + [ct.c_void_p] * 3 + [ct.c_int] * 2
     )
@@ -152,6 +156,8 @@ class AmxLinear(torch.nn.Module):
             self.bias = torch.nn.functional.pad(bias.float(), (0, pad))
         self.hadamard = hadamard
         self.lib = kernel()
+        # Input stage folded into the limb split: 0 none, 1 RMS norm, 2 SiLU(x) * y.
+        self.mode, self.norm_weight, self.eps = 0, None, 0.0
         factored = factor(weight, scales)
         self.scales = None
         if factored is not None:
@@ -178,19 +184,39 @@ class AmxLinear(torch.nn.Module):
         self.packed = torch.stack(blocks).view(torch.int16)
         self.pairs = torch.tensor(PAIRS[len(parts)], dtype=torch.uint8).flatten()
 
+    def absorb_norm(self, norm):
+        """Apply an RMS norm module to each input row before the product."""
+        if self.in_features % 64:
+            raise ValueError("Unsupported input width")
+        self.mode = 1
+        self.norm_weight = norm.weight.detach().float().contiguous()
+        self.eps = float(norm.variance_epsilon)
+
+    def absorb_swiglu(self):
+        """Take rows (gate, up) of twice the input width and multiply SiLU(gate) * up."""
+        self.mode = 2
+
     def forward(self, x):
         shape = x.shape[:-1]
         k = self.in_features
-        rows = x.reshape(-1, k)
+        rows = x.reshape(-1, 2 * k if self.mode == 2 else k)
         if rows.stride(1) != 1 or x.dtype != torch.float32:
             rows = rows.float().contiguous()
         m = rows.shape[0]
         mp = -(-m // 16) * 16
         limbs = scratch(3 * mp * k)
-        ok = self.lib.amx_prep(
-            m, mp, k, rows.stride(0), int(self.hadamard > 1), 3,
-            rows.data_ptr(), limbs.data_ptr(),
-        )
+        if self.mode:
+            ok = self.lib.amx_prep_ex(
+                m, mp, k, rows.stride(0), int(self.hadamard > 1), self.mode,
+                rows.data_ptr(),
+                self.norm_weight.data_ptr() if self.norm_weight is not None else None,
+                self.eps, limbs.data_ptr(),
+            )
+        else:
+            ok = self.lib.amx_prep(
+                m, mp, k, rows.stride(0), int(self.hadamard > 1), 3,
+                rows.data_ptr(), limbs.data_ptr(),
+            )
         out = torch.empty(mp, self.padded)
         bias = self.bias.data_ptr() if self.bias is not None else None
         if ok and self.scales is not None:
@@ -272,9 +298,19 @@ class FeedForward(torch.nn.Module):
         self.gate_up = AmxLinear(weight, bias, gate.hadamard_block, scales)
         self.down = down
         self.act_fn = original.act_fn
+        self.fused = (
+            isinstance(down, AmxLinear)
+            and down.mode == 0
+            and down.in_features == self.width
+            and (isinstance(self.act_fn, torch.nn.SiLU) or type(self.act_fn).__name__ == "SiLUActivation")
+        )
+        if self.fused:
+            down.absorb_swiglu()
 
     def forward(self, x):
         both = self.gate_up(x)
+        if self.fused:
+            return self.down(both)
         gate, up = both[..., : self.width], both[..., self.width :]
         # The stock module computes act_fn(gate) * up. Reuse the product's storage.
         if isinstance(self.act_fn, torch.nn.SiLU) or type(self.act_fn).__name__ == "SiLUActivation":
@@ -336,6 +372,30 @@ def fuse_projections(layers):
         out.append(Slice(shared, start, start + l.out_features, i == len(layers) - 1))
         start += l.out_features
     return out
+
+
+def rms_norm(module):
+    return type(module).__name__.endswith("RMSNorm") and hasattr(module, "variance_epsilon")
+
+
+def absorb_norms(block):
+    """Move each RMS norm of a forked encoder block into the product that follows it.
+
+    The block keeps the unnormalized input as its residual, so only the norm's
+    output changes hands. A replaced norm becomes an identity.
+    """
+    for norm, user in (
+        ("norm_feed_forward1", "feed_forward1"),
+        ("norm_feed_forward2", "feed_forward2"),
+    ):
+        ff = getattr(block, user, None)
+        if isinstance(ff, FeedForward) and rms_norm(getattr(block, norm, None)):
+            ff.gate_up.absorb_norm(getattr(block, norm))
+            setattr(block, norm, torch.nn.Identity())
+    q = getattr(getattr(block, "self_attn", None), "q_proj", None)
+    if isinstance(q, Slice) and rms_norm(getattr(block, "norm_self_att", None)):
+        q.shared.linear.absorb_norm(block.norm_self_att)
+        block.norm_self_att = torch.nn.Identity()
 
 
 def fusable(layers):

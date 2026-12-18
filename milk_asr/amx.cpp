@@ -9,6 +9,7 @@
 #include <unistd.h>
 
 #include "fwht.h"
+#include "vmath.h"
 
 namespace {
 
@@ -75,6 +76,64 @@ extern "C" int amx_prep(int M, int Mp, int K, long ldx, int rotate, int limbs,
         const int kk = k + 16 * j;
         limbs_out(v[j], limbs, plane,
                   out + row + (size_t)(kk / 32) * 512 + (kk % 32));
+      }
+    }
+  }
+  return 1;
+}
+
+// amx_prep with the layer before the product folded in. mode 1: RMS norm of each
+// row, weight * (x * rsqrt(mean(x * x) + eps)), as torch computes it but for the
+// order of the mean's sum. mode 2: SiLU(x) * y for row x and y = x + K, so ldx is at
+// least 2K. Always three limbs.
+extern "C" int amx_prep_ex(int M, int Mp, int K, long ldx, int rotate, int mode,
+                           const float* x, const float* w, float eps,
+                           uint16_t* out) {
+  if (Mp % 16 || Mp < M || K % 32 || (rotate && K % 128) || mode < 0 || mode > 2)
+    return 0;
+  if (mode == 1 && (K % 64 || !w)) return 0;
+  const size_t plane = (size_t)Mp * K;
+  const int step = rotate ? 128 : 32;
+  for (int m = 0; m < Mp; ++m) {
+    const size_t row = (size_t)(m / 16) * 16 * K + (size_t)(m % 16) * 32;
+    const float* xr = x + m * ldx;
+    __m512 r = _mm512_set1_ps(1.0f);
+    if (mode == 1 && m < M) {
+      __m512 a[4] = {_mm512_setzero_ps(), _mm512_setzero_ps(), _mm512_setzero_ps(),
+                     _mm512_setzero_ps()};
+      for (int k = 0; k < K; k += 64)
+        for (int j = 0; j < 4; ++j) {
+          const __m512 v = _mm512_loadu_ps(xr + k + 16 * j);
+          a[j] = _mm512_add_ps(a[j], _mm512_mul_ps(v, v));
+        }
+      const float sum = _mm512_reduce_add_ps(
+          _mm512_add_ps(_mm512_add_ps(a[0], a[1]), _mm512_add_ps(a[2], a[3])));
+      const float var = sum / (float)K;
+      // torch's vectorized rsqrt: 1 / sqrt, each correctly rounded.
+      const __m512 d = _mm512_sqrt_ps(_mm512_set1_ps(var + eps));
+      r = _mm512_div_ps(_mm512_set1_ps(1.0f), d);
+    }
+    for (int k = 0; k < K; k += step) {
+      __m512 v[8];
+      const int n = step / 16;
+      for (int j = 0; j < n; ++j) {
+        const int kk = k + 16 * j;
+        if (m >= M) {
+          v[j] = _mm512_setzero_ps();
+        } else if (mode == 1) {
+          v[j] = _mm512_mul_ps(_mm512_loadu_ps(w + kk),
+                               _mm512_mul_ps(_mm512_loadu_ps(xr + kk), r));
+        } else if (mode == 2) {
+          v[j] = _mm512_mul_ps(skim::silu_ps(_mm512_loadu_ps(xr + kk)),
+                               _mm512_loadu_ps(xr + K + kk));
+        } else {
+          v[j] = _mm512_loadu_ps(xr + kk);
+        }
+      }
+      if (rotate && m < M) skim::rotate128(v);
+      for (int j = 0; j < n; ++j) {
+        const int kk = k + 16 * j;
+        limbs_out(v[j], 3, plane, out + row + (size_t)(kk / 32) * 512 + (kk % 32));
       }
     }
   }
