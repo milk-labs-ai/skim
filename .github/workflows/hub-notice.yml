@@ -21,7 +21,7 @@ jobs:
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
         run: |
-          python -I - <<'PY'
+          python -P - <<'PY'
           import hashlib, pathlib
           from huggingface_hub import HfApi, CommitOperationAdd
           repo = "milk-labs/skim-0.5_cohere-transcribe-2.0-nano"
