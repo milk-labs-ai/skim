@@ -1,4 +1,4 @@
-"""Milk Labs Skim 0.5.2. English transcription with optional word timestamps."""
+"""Milk Labs Skim 0.5.4. English transcription with optional word timestamps."""
 
 from dataclasses import dataclass
 from io import BytesIO
@@ -151,14 +151,8 @@ class Skim:
             raise ValueError("Use verbatim or clean")
         wav = read_audio(path)
         m, p = self.model, self.processor
-        g = rt.transcribe_batch(m, p, [wav], transcript_mode=mode)[0]
-        text = g["text"]
-        second = policy.route(text, g["mean_logprob"])
-        if second:
-            text = policy.decode(m, p, [wav], mode, policy.BEAMS)[0]
+        text, source, score = policy.recognize(m, p, wav, mode)
         words = []
         if timestamps and text.strip():
             words = align(m, p, wav, text, mode)["chunks"]
-        return Transcript(
-            text, words, g["mean_logprob"], "beam4" if second else "greedy"
-        )
+        return Transcript(text, words, score, source)

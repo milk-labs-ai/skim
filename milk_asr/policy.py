@@ -13,7 +13,7 @@ def route(text, mean_lp):
 
 
 @torch.inference_mode()
-def decode(model, processor, audio, mode, beams):
+def decode(model, processor, audio, mode, beams, *, details=False):
     mi, indices = rt._prepare_model_inputs(
         processor,
         audio,
@@ -31,6 +31,17 @@ def decode(model, processor, audio, mode, beams):
         length_penalty=1.0,
     )
     chunks = processor.batch_decode(seq, skip_special_tokens=True)
+    if details:
+        return rt.chunk_info(
+            processor,
+            model,
+            mi,
+            seq,
+            indices,
+            [rt.clean_text(t) for t in chunks],
+            len(audio),
+            448,
+        )
     if indices is None:
         assert len(chunks) == len(audio)
         return list(map(rt.clean_text, chunks))
@@ -40,3 +51,77 @@ def decode(model, processor, audio, mode, beams):
     ):
         result[int(i[0] if isinstance(i, (list, tuple)) else i)].append(text)
     return [rt.clean_text(" ".join(ts)) for ts in result]
+
+
+def minimum_frames(processor, text):
+    """CTC requires a blank between two adjacent instances of a label."""
+    _, labels, repeats = processor._alignment_targets(text, "en")
+    return len(labels) + repeats
+
+
+def needs_beam(first):
+    return route(first["text"], first["mean_logprob"]) or any(
+        chunk["capped"] for chunk in first["chunks"]
+    )
+
+
+def collapse_loop(text):
+    """Keep one copy of an exact trailing word loop, only after a real prefix."""
+    words = text.split()
+    start = len(words) - 1
+    while start > 0 and words[start - 1] == words[-1]:
+        start -= 1
+    if start > 0 and len(words) - start >= 4:
+        return " ".join(words[: start + 1])
+    return None
+
+
+def select_chunk(processor, greedy, beam):
+    """Reject unfinished beams and paths too long even with doubled CTC frames."""
+    frames = beam["frames"]
+    if frames != greedy["frames"] or frames <= 0:
+        raise ValueError("Greedy and beam audio frames must match")
+    if not beam["capped"] and minimum_frames(processor, beam["text"]) <= 2 * frames:
+        return beam["text"], "beam4"
+    if not greedy["capped"] and 0 < minimum_frames(processor, greedy["text"]) <= frames:
+        return greedy["text"], "greedy"
+    # Both passes failed. Never shorten a feasible transcript. Require exact
+    # agreement on every retained word, including case and punctuation.
+    prefix = collapse_loop(beam["text"])
+    if (
+        prefix
+        and prefix == collapse_loop(greedy["text"])
+        and 0 < minimum_frames(processor, prefix) <= frames
+    ):
+        return prefix, "recovered"
+    raise RuntimeError(
+        "No reliable Skim transcript. Retry with a shorter segment or clearer audio."
+    )
+
+
+def select(processor, first, second):
+    """Choose per chunk without discarding unaffected parts of long recordings."""
+    if second is None:
+        if needs_beam(first):
+            raise ValueError("Missing beam results")
+        return first["text"], "greedy"
+    parts, sources = [], set()
+    for greedy, beam in zip(first["chunks"], second, strict=True):
+        text, source = select_chunk(processor, greedy, beam)
+        sources.add(source)
+        parts.append(text)
+    selected = "mixed" if len(sources) > 1 else sources.pop()
+    return rt.clean_text(" ".join(parts)), selected
+
+
+def recognize(model, processor, wav, mode):
+    first = rt.transcribe_batch(
+        model, processor, [wav], transcript_mode=mode, details=True
+    )[0]
+    second = (
+        decode(model, processor, [wav], mode, BEAMS, details=True)[0]
+        if needs_beam(first)
+        else None
+    )
+    text, source = select(processor, first, second)
+    return text, source, first["mean_logprob"]

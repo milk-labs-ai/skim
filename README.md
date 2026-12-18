@@ -2,9 +2,9 @@
 
 # Skim
 
-**English speech recognition with word timestamps, running locally on CPU or CUDA.** Skim 0.5.2 is a 4-bit derivative of [Cohere Transcribe 2.0 Nano](https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano). It has 456 million parameters. The default SafeTensors weights take 289 MB on disk.
+**English speech recognition with word timestamps, running locally on CPU or CUDA.** Skim 0.5.4 is a 4-bit derivative of [Cohere Transcribe 2.0 Nano](https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano). It has 456 million parameters. The default SafeTensors weights take 289 MB on disk.
 
-**[Skim 0.5.3 offline CPU queue and T4 benchmarks](benchmarks/skim-053/README.md)** · Four logical CPUs reached 11.77× real time with word timestamps, up from 7.18× on the previous optimized path. All 256 transcripts, retry decisions and word intervals matched. This optional example installs the pinned 0.5.3 wheel separately.
+**New in 0.5.4** — Use `from milk_asr import SkimBatch` for offline CPU or Tesla T4 batches. See the [batch guide](docs/batch.md) and [earlier measurements](benchmarks/skim-053/README.md). The standard `Skim` interface remains available.
 
 [Try Skim in your browser](https://huggingface.co/spaces/milk-labs/skim) · [Model and weights](https://huggingface.co/milk-labs/skim-0.5_cohere-transcribe-2.0-nano) · [Notebook](Try-Skim.ipynb) · [Benchmarks](docs/evaluation.md) · [How Skim got down to 220 MB](docs/research.md)
 
@@ -15,7 +15,7 @@ The browser demo plays a sample immediately. To transcribe your own clip, choose
 Start with Python 3.12 in a fresh virtual environment. For a CPU-only install on Linux, [install PyTorch first](#cpu-only-installation-on-linux). Then run these commands in your terminal.
 
 ```bash
-python -m pip install "https://huggingface.co/milk-labs/skim-0.5_cohere-transcribe-2.0-nano/resolve/v0.5.2/releases/milk_asr-0.5.2-py3-none-any.whl#sha256=6242738763a37f3b576ed17b3b1c20de2318021b50792e8e4c6314275a73a250"
+python -m pip install "https://github.com/milk-labs-ai/skim/releases/download/v0.5.4/milk_asr-0.5.4-py3-none-any.whl"
 milk-asr --demo
 ```
 

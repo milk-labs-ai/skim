@@ -1,0 +1,6 @@
+skim
+*.whl
+*.parquet
+.venv-*/
+__pycache__/
+.ruff_cache/
