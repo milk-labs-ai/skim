@@ -3,7 +3,7 @@
 from copy import copy
 import multiprocessing as mp
 import torch
-from . import _q4, policy, runtime
+from . import _amx, _q4, policy, runtime
 from ._capture import Capture
 from ._subsample import ChannelsLastSubsampler
 
@@ -82,6 +82,13 @@ def fold(model, path=""):
         effective = runtime._apply_block_hadamard(w, block)
         if model.inv_scale is not None:
             effective.mul_(model.inv_scale)
+        if (
+            path.startswith(("model.encoder.", "model.multi_modal_projector."))
+            and _amx.kernel() is not None
+            and _q4.usable(model)
+        ):
+            # Exact weight parts on AMX tiles. The rotation moves back to the input.
+            return _amx.AmxLinear(w, model.bias, block).eval()
         if path.startswith("model.decoder.") and _q4.usable(model):
             # Decoding steps stream the packed bytes. Larger inputs use `effective`.
             return _q4.Q4Linear(
@@ -118,6 +125,8 @@ def _init(model, processor, threads):
     global _model, _proc
     _model, _proc = model, processor
     torch.set_num_threads(threads)
+    if _amx.kernel() is not None and not _amx.enable():
+        raise RuntimeError("AMX tile state unavailable in worker")
 
 
 def _batch(task):
