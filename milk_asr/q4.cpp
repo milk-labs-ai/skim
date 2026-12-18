@@ -10,6 +10,10 @@
 
 namespace {
 
+// The weights stream from memory once per step. Requesting them a few rows ahead
+// keeps enough lines in flight; without it the loop waits on memory latency.
+constexpr int kAhead = 2048;
+
 template <int MB>
 void rows(int N, int K, const float* x, const uint8_t* qw, const float* sc,
           float* y, int ldy) {
@@ -25,6 +29,7 @@ void rows(int N, int K, const float* x, const uint8_t* qw, const float* sc,
     for (int g = 0; g < G; ++g) {
       const __m512 lut = _mm512_mul_ps(base, _mm512_set1_ps(s[g]));
       const uint8_t* qg = q + g * 64;
+      _mm_prefetch(reinterpret_cast<const char*>(qg + kAhead), _MM_HINT_T0);
       const float* xg = x + g * 128;
       __m512 w[8];
       for (int c = 0; c < 4; ++c) {
