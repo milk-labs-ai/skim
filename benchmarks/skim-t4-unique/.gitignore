@@ -1,0 +1,7 @@
+.venv-*/
+skim/
+*.parquet
+*.so
+__pycache__/
+*.pyc
+replay.log

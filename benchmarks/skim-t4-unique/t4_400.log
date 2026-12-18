@@ -1,0 +1,85 @@
+DEVICE Tesla T4 2.11.0+cu128
+BASE 349.479875 ([0, 0, 0], 26) 843 df37bb0dd8e99f6d13390a5f37f24a705b8b2ffbc5a994cee9c24420d18ece5c Counter({'greedy': 60, 'beam4': 4})
+BENCH previous 64 4 0 11.875282 117.717 [0, 0, 0] 104 3533820416 a5fd1f939b864b618da5476b5e05ee10f36be2c6fef09b7d87d597fdb0365434
+BENCH previous 64 4 1 6.520958 214.373 [0, 0, 0] 104 3533820416 a5fd1f939b864b618da5476b5e05ee10f36be2c6fef09b7d87d597fdb0365434
+READY
+START profile_run.py
+GenerationConfig {
+  "bos_token_id": 4,
+  "decoder_start_token_id": 13764,
+  "do_sample": false,
+  "eos_token_id": 3,
+  "num_beams": 1,
+  "output_attentions": false,
+  "output_hidden_states": false,
+  "pad_token_id": 2,
+  "use_cache": true
+}
+
+PROFILE 59760 1.0492333349993714 {'_prepare_model_inputs': 0.20568456100045296, 'encode': 0.23189433699917572, 'generate': 0.41751220299920533, 'compute_greedy_confidence': 0.004275985000276705, 'decode': 0.2631214329994691, 'get_alignment_logits': 0.0460729349997564, 'align_word_timestamps': 0.13795912800014776} Counter({'greedy': 52, 'beam4': 12})
+PROFILE 80240 1.090277563998825 {'_prepare_model_inputs': 0.24554162400090718, 'encode': 0.3136333700003888, 'generate': 0.24011545599933015, 'compute_greedy_confidence': 0.005860856999788666, 'get_alignment_logits': 0.06161477800014836, 'align_word_timestamps': 0.21919050100041204} Counter({'greedy': 64})
+PROFILE 113600 1.799213640000744 {'_prepare_model_inputs': 0.37405130099978123, 'encode': 0.4375495860003866, 'generate': 0.6256149219989311, 'compute_greedy_confidence': 0.007536753000749741, 'decode': 0.3132838860001357, 'get_alignment_logits': 0.0927062360005948, 'align_word_timestamps': 0.25494630100001814} Counter({'greedy': 60, 'beam4': 4})
+PROFILE 174160 2.2759374379984365 {'_prepare_model_inputs': 0.6586482750008145, 'encode': 0.6722182739995333, 'generate': 0.4325160259995755, 'compute_greedy_confidence': 0.009692141000414267, 'get_alignment_logits': 0.1525311329987744, 'align_word_timestamps': 0.34542113399947993} Counter({'greedy': 64})
+ARCH sdpa
+FEATURES CohereAsrFeatureExtractor {
+  "dither": 1e-05,
+  "feature_extractor_type": "CohereAsrFeatureExtractor",
+  "feature_size": 128,
+  "hop_length": 160,
+  "max_audio_clip_s": 35,
+  "min_energy_window_samples": 1600,
+  "n_fft": 512,
+  "overlap_chunk_second": 5,
+  "padding_side": "right",
+  "padding_value": 0.0,
+  "preemphasis": 0.97,
+  "return_attention_mask": true,
+  "sampling_rate": 16000,
+  "win_length": 400
+}
+
+FINISH profile_run.py
+START graph.py
+BENCH graph 64 4 0 5.875533 237.922 [0, 0, 0] 104 3926922240 a5fd1f939b864b618da5476b5e05ee10f36be2c6fef09b7d87d597fdb0365434
+BENCH graph 64 4 1 5.797374 241.13 [0, 0, 0] 104 4131015168 a5fd1f939b864b618da5476b5e05ee10f36be2c6fef09b7d87d597fdb0365434
+FINISH graph.py
+START compact.py
+PROMPT tensor([[13764,     7,     4,     5,   221,    62]])
+BENCH compact 64 4 0 4.798766 291.308 [0, 0, 0] 104 4131015168 a5fd1f939b864b618da5476b5e05ee10f36be2c6fef09b7d87d597fdb0365434
+BENCH compact 64 4 1 4.868168 287.155 [0, 0, 0] 104 4131015168 a5fd1f939b864b618da5476b5e05ee10f36be2c6fef09b7d87d597fdb0365434
+FINISH compact.py
+START front.py
+BENCH frontend 64 4 0 3.716713 376.117 [0, 0, 0] 104 4131015680 a5fd1f939b864b618da5476b5e05ee10f36be2c6fef09b7d87d597fdb0365434
+BENCH frontend 64 4 1 3.502787 399.088 [0, 0, 0] 104 4131015680 a5fd1f939b864b618da5476b5e05ee10f36be2c6fef09b7d87d597fdb0365434
+BENCH frontend 64 4 2 3.482951 401.361 [0, 0, 0] 104 4131015680 a5fd1f939b864b618da5476b5e05ee10f36be2c6fef09b7d87d597fdb0365434
+FINISH front.py
+START sweep.py
+BENCH size 32 4 0 13.008724 107.46 [0, 0, 0] 104 3466847744 a5fd1f939b864b618da5476b5e05ee10f36be2c6fef09b7d87d597fdb0365434
+BENCH size 32 4 1 3.7557 372.213 [0, 0, 0] 104 3574368256 a5fd1f939b864b618da5476b5e05ee10f36be2c6fef09b7d87d597fdb0365434
+BENCH size 48 4 0 11.204453 124.765 [0, 0, 0] 104 3153753600 a5fd1f939b864b618da5476b5e05ee10f36be2c6fef09b7d87d597fdb0365434
+BENCH size 48 4 1 3.696409 378.183 [0, 0, 0] 104 3350416384 a5fd1f939b864b618da5476b5e05ee10f36be2c6fef09b7d87d597fdb0365434
+BENCH size 40 4 0 9.395349 148.788 [0, 0, 0] 104 2985009152 a5fd1f939b864b618da5476b5e05ee10f36be2c6fef09b7d87d597fdb0365434
+BENCH size 40 4 1 3.686051 379.246 [0, 0, 0] 104 3159036416 a5fd1f939b864b618da5476b5e05ee10f36be2c6fef09b7d87d597fdb0365434
+FINISH sweep.py
+START pipeline.py
+BENCH pooled 64 4 0 3.353837 416.812 [0, 0, 0] 104 4227771904 a5fd1f939b864b618da5476b5e05ee10f36be2c6fef09b7d87d597fdb0365434
+BENCH pooled 64 4 1 3.219647 434.184 [0, 0, 0] 104 4432552960 a5fd1f939b864b618da5476b5e05ee10f36be2c6fef09b7d87d597fdb0365434
+BENCH pooled 64 4 2 3.202996 436.441 [0, 0, 0] 104 4432552960 a5fd1f939b864b618da5476b5e05ee10f36be2c6fef09b7d87d597fdb0365434
+BENCH pooled 64 4 3 3.25624 429.305 [0, 0, 0] 104 4432552960 a5fd1f939b864b618da5476b5e05ee10f36be2c6fef09b7d87d597fdb0365434
+BENCH pooled 64 4 4 3.270826 427.39 [0, 0, 0] 104 4432552960 a5fd1f939b864b618da5476b5e05ee10f36be2c6fef09b7d87d597fdb0365434
+FINISH pipeline.py
+START confirm_gpu.py
+SHA 055796274724567e431011882b65814e75f8a03e853122356ce2c64b8387c01f
+BENCH package 64 4 0 3.444584 405.831 [0, 0, 0] 104 4253331456 a5fd1f939b864b618da5476b5e05ee10f36be2c6fef09b7d87d597fdb0365434
+BENCH package 64 4 1 3.195197 437.506 [0, 0, 0] 104 4449478144 a5fd1f939b864b618da5476b5e05ee10f36be2c6fef09b7d87d597fdb0365434
+BENCH package 64 4 2 3.187209 438.603 [0, 0, 0] 104 4449478144 a5fd1f939b864b618da5476b5e05ee10f36be2c6fef09b7d87d597fdb0365434
+BENCH package 64 4 3 3.224993 433.464 [0, 0, 0] 104 4449478144 a5fd1f939b864b618da5476b5e05ee10f36be2c6fef09b7d87d597fdb0365434
+BENCH package 64 4 4 3.239323 431.547 [0, 0, 0] 104 4449478144 a5fd1f939b864b618da5476b5e05ee10f36be2c6fef09b7d87d597fdb0365434
+BENCH package 64 4 5 3.273783 427.004 [0, 0, 0] 104 4449478144 a5fd1f939b864b618da5476b5e05ee10f36be2c6fef09b7d87d597fdb0365434
+BENCH package 64 4 6 3.233041 432.385 [0, 0, 0] 104 4449478144 a5fd1f939b864b618da5476b5e05ee10f36be2c6fef09b7d87d597fdb0365434
+BENCH shortqueue 64 1 0 1.399406 249.734 [0, 0, 0] 26 4363701760 df37bb0dd8e99f6d13390a5f37f24a705b8b2ffbc5a994cee9c24420d18ece5c
+BENCH shortqueue 64 1 1 1.397019 250.161 [0, 0, 0] 26 4363701760 df37bb0dd8e99f6d13390a5f37f24a705b8b2ffbc5a994cee9c24420d18ece5c
+BENCH shortqueue 64 1 2 1.388363 251.721 [0, 0, 0] 26 4363701760 df37bb0dd8e99f6d13390a5f37f24a705b8b2ffbc5a994cee9c24420d18ece5c
+BENCH shortqueue 64 1 3 1.397444 250.085 [0, 0, 0] 26 4363701760 df37bb0dd8e99f6d13390a5f37f24a705b8b2ffbc5a994cee9c24420d18ece5c
+BENCH shortqueue 64 1 4 1.385442 252.252 [0, 0, 0] 26 4363701760 df37bb0dd8e99f6d13390a5f37f24a705b8b2ffbc5a994cee9c24420d18ece5c
+FINISH confirm_gpu.py
