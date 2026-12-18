@@ -53,6 +53,10 @@ def kernel():
     lib.q4_gemm.argtypes = [ct.c_int] * 3 + [ct.c_void_p] * 4
     lib.q4_hadamard.argtypes = [ct.c_int] * 2 + [ct.c_void_p] * 2
     lib.q4_gemm.restype = lib.q4_hadamard.restype = ct.c_int
+    lib.q4_linear.argtypes = (
+        [ct.c_int] * 3 + [ct.c_void_p, ct.c_long, ct.c_int] + [ct.c_void_p] * 4
+    )
+    lib.q4_linear.restype = ct.c_int
     return lib
 
 
@@ -63,15 +67,17 @@ def pack(qweight, n, k):
 
 
 class Q4Linear(torch.nn.Module):
-    def __init__(self, qweight, scales, dense, bias, hadamard, wide=None):
+    def __init__(self, qweight, scales, dense, bias, hadamard, wide=None, packed=None):
         super().__init__()
         self.out_features, self.in_features = dense.shape
-        self.packed = pack(qweight, self.out_features, self.in_features)
+        if packed is None:
+            packed = pack(qweight, self.out_features, self.in_features)
+        self.packed = packed
         self.scales = scales.float().contiguous()
         # More than ROWS rows: `wide` if given (exact weights on AMX), else `dense`.
         self.wide = wide
         self.dense = None if wide is not None else dense
-        self.bias = bias
+        self.bias = None if bias is None else bias.detach().float().contiguous()
         self.hadamard = hadamard
         self.lib = kernel()
 
@@ -82,25 +88,74 @@ class Q4Linear(torch.nn.Module):
             if self.wide is not None:
                 return self.wide(x)
             return F.linear(x, self.dense, self.bias)
-        rows = rows.contiguous()
+        if rows.stride(1) != 1:
+            rows = rows.contiguous()
         m = rows.shape[0]
-        if self.hadamard > 1:
-            rotated = torch.empty_like(rows)
-            self.lib.q4_hadamard(m, self.in_features, rows.data_ptr(), rotated.data_ptr())
-            rows = rotated
-        y = rows.new_empty(m, self.out_features)
-        self.lib.q4_gemm(
-            m,
-            self.out_features,
-            self.in_features,
-            rows.data_ptr(),
-            self.packed.data_ptr(),
-            self.scales.data_ptr(),
-            y.data_ptr(),
+        y = torch.empty(m, self.out_features)
+        ok = self.lib.q4_linear(
+            m, self.out_features, self.in_features, rows.data_ptr(), rows.stride(0),
+            int(self.hadamard > 1), self.packed.data_ptr(), self.scales.data_ptr(),
+            self.bias.data_ptr() if self.bias is not None else None, y.data_ptr(),
         )
-        if self.bias is not None:
-            y += self.bias
-        return y.reshape(*shape, self.out_features)
+        if not ok:
+            raise RuntimeError("4-bit kernel rejected its inputs")
+        return y.view(*shape, self.out_features)
+
+
+def fuse(layers, wide=None):
+    """One Q4Linear for same-input release layers, outputs concatenated in order.
+
+    `wide`, if given, maps (weight, bias, hadamard, scales) to the product for inputs
+    of more than ROWS rows. Each output row is computed as in its own layer.
+    """
+    n = sum(l.out_features for l in layers)
+    k = layers[0].in_features
+    packed = torch.cat([pack(l.qweight, l.out_features, k) for l in layers])
+    scales = torch.cat([l.scales for l in layers])
+    bias = None
+    if any(l.bias is not None for l in layers):
+        bias = torch.cat(
+            [l.bias if l.bias is not None else torch.zeros(l.out_features) for l in layers]
+        )
+    block = layers[0].hadamard_block
+    weights = [l.dequantize(torch.float32) for l in layers]
+    big = None
+    if wide is not None:
+        big = wide(torch.cat(weights), bias, block, scales)
+        dense = torch.empty(n, k, device="meta")
+    else:
+        dense = torch.cat(
+            [runtime._apply_block_hadamard(w, block) if block > 1 else w for w in weights]
+        )
+    return Q4Linear(None, scales, dense, bias, block, big, packed=packed).eval()
+
+
+class FeedForward(torch.nn.Module):
+    """Decoder SwiGLU with one product for the gate and up projections."""
+
+    def __init__(self, original, gate_up, down, width):
+        super().__init__()
+        self.gate_up, self.down, self.width = gate_up, down, width
+        self.act_fn = original.act_fn
+
+    def forward(self, x):
+        both = self.gate_up(x)
+        gate, up = both[..., : self.width], both[..., self.width :]
+        # Stock: act_fn(gate) * up, with the same values in new tensors.
+        if isinstance(self.act_fn, torch.nn.SiLU) or type(self.act_fn).__name__ == "SiLUActivation":
+            F.silu(gate, inplace=True)
+        else:
+            gate.copy_(self.act_fn(gate))
+        gate.mul_(up)
+        return self.down(gate)
+
+
+def fusable(layers):
+    return (
+        kernel() is not None
+        and all(isinstance(l, runtime.PackedQuantLinear) and usable(l) for l in layers)
+        and len({(l.in_features, l.hadamard_block) for l in layers}) == 1
+    )
 
 
 def usable(layer):

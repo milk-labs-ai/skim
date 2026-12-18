@@ -5,6 +5,7 @@
 // input 64 + j (high nibble).
 #include <immintrin.h>
 #include <stdint.h>
+#include <stdlib.h>
 
 #include "fwht.h"
 
@@ -81,5 +82,42 @@ extern "C" int q4_gemm(int M, int N, int K, const float* x, const uint8_t* qw,
     int mb = M - m < 8 ? M - m : 8;
     table[mb](N, K, x + (size_t)m * K, qw, sc, y + (size_t)m * N, N);
   }
+  return 1;
+}
+
+// One projection of up to 8 rows: optional 128-block rotation of x (row stride
+// ldx) into scratch, the product, then y += bias as torch adds it.
+extern "C" int q4_linear(int M, int N, int K, const float* x, long ldx,
+                         int rotate, const uint8_t* qw, const float* sc,
+                         const float* bias, float* y) {
+  if (M < 1 || M > 8 || N < 1 || K < 128 || K % 128 || ldx < K) return 0;
+  static thread_local float* buf = nullptr;
+  static thread_local size_t cap = 0;
+  const size_t need = (size_t)M * K;
+  const float* rows = x;
+  int ld = (int)ldx;
+  if (rotate || ldx != K) {
+    if (cap < need) {
+      free(buf);
+      buf = (float*)aligned_alloc(64, ((need * sizeof(float) + 63) / 64) * 64);
+      cap = buf ? need : 0;
+      if (!buf) return 0;
+    }
+    for (int m = 0; m < M; ++m) {
+      const float* src = x + (size_t)m * ldx;
+      float* dst = buf + (size_t)m * K;
+      if (rotate)
+        hadamard(1, K, src, dst);
+      else
+        for (int k = 0; k < K; ++k) dst[k] = src[k];
+    }
+    rows = buf;
+    ld = K;
+  }
+  (void)ld;
+  table[M](N, K, rows, qw, sc, y, N);
+  if (bias)
+    for (int m = 0; m < M; ++m)
+      for (int n = 0; n < N; ++n) y[(size_t)m * N + n] += bias[n];
   return 1;
 }

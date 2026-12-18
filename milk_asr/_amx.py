@@ -370,6 +370,11 @@ def fuse_projections(layers):
         bias = None
     scales = torch.cat([l.scales for l in layers])
     shared = Shared(AmxLinear(weight, bias, layers[0].hadamard_block, scales).eval())
+    return slices(shared, layers)
+
+
+def slices(shared, layers):
+    """Slice modules standing in for `layers`, called in order on one input."""
     out, start = [], 0
     for i, l in enumerate(layers):
         out.append(Slice(shared, start, start + l.out_features, i == len(layers) - 1))

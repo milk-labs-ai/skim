@@ -119,6 +119,17 @@ def fold(model, path=""):
         if isinstance(model, torch.nn.Linear):
             return _amx.AmxLinear(model.weight, model.bias).eval()
     kind = type(model).__name__
+    wide = None
+    if _amx.kernel() is not None:
+        wide = lambda w, b, h, s: _amx.AmxLinear(w, b, h, s).eval()
+    if (
+        kind == "CohereAsrV2DecoderMLP"
+        and path.startswith("model.decoder.")
+        and _q4.fusable([model.gate_proj, model.up_proj])
+    ):
+        gate_up = _q4.fuse([model.gate_proj, model.up_proj], wide)
+        down = fold(model.down_proj, f"{path}down_proj.")
+        return _q4.FeedForward(model, gate_up, down, model.gate_proj.out_features).eval()
     if (
         kind == "CohereAsrV2EncoderFeedForward"
         and path.startswith("model.encoder.")
@@ -144,6 +155,14 @@ def fold(model, path=""):
             return _amx.Convolution(model, pw1, pw2).eval()
     if kind == "CohereAsrV2EncoderBlock" and path.startswith("model.encoder."):
         _amx.absorb_norms(result)
+    if (
+        kind == "CohereAsrV2Attention"
+        and path.startswith("model.decoder.")
+        and _q4.fusable([model.q_proj, model.k_proj, model.v_proj])
+    ):
+        layers = [model.q_proj, model.k_proj, model.v_proj]
+        shared = _amx.Shared(_q4.fuse(layers, wide))
+        result.q_proj, result.k_proj, result.v_proj = _amx.slices(shared, layers)
     if kind == "CohereAsrV2EncoderSubsamplingConv2D":
         return ChannelsLastSubsampler(result).eval()
     return result
