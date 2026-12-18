@@ -63,12 +63,14 @@ def pack(qweight, n, k):
 
 
 class Q4Linear(torch.nn.Module):
-    def __init__(self, qweight, scales, dense, bias, hadamard):
+    def __init__(self, qweight, scales, dense, bias, hadamard, wide=None):
         super().__init__()
         self.out_features, self.in_features = dense.shape
         self.packed = pack(qweight, self.out_features, self.in_features)
         self.scales = scales.float().contiguous()
-        self.dense = dense
+        # More than ROWS rows: `wide` if given (exact weights on AMX), else `dense`.
+        self.wide = wide
+        self.dense = None if wide is not None else dense
         self.bias = bias
         self.hadamard = hadamard
         self.lib = kernel()
@@ -77,6 +79,8 @@ class Q4Linear(torch.nn.Module):
         shape = x.shape[:-1]
         rows = x.reshape(-1, self.in_features)
         if rows.shape[0] > ROWS or x.dtype != torch.float32:
+            if self.wide is not None:
+                return self.wide(x)
             return F.linear(x, self.dense, self.bias)
         rows = rows.contiguous()
         m = rows.shape[0]
@@ -111,15 +115,17 @@ def usable(layer):
     )
 
 
-def head(lm):
+def head(lm, wide=None):
     """Tied output table: same packing, no rotation."""
     shared = lm.shared
     if kernel() is None or shared.bits != 4 or shared.group_size != 128:
         return lm
+    dense = shared.dequantize(torch.float32)
     return Q4Linear(
         shared.qweight,
         shared.scales,
-        shared.dequantize(torch.float32),
+        dense,
         lm.bias,
         0,
+        wide(dense, lm.bias, 0) if wide else None,
     ).eval()

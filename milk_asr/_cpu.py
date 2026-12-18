@@ -90,16 +90,23 @@ def fold(model, path=""):
             # Exact weight parts on AMX tiles. The rotation moves back to the input.
             return _amx.AmxLinear(w, model.bias, block).eval()
         if path.startswith("model.decoder.") and _q4.usable(model):
-            # Decoding steps stream the packed bytes. Larger inputs use `effective`.
+            # Decoding steps stream the packed bytes. Larger inputs, such as the
+            # prompt and encoder states, use exact weights on AMX or `effective`.
+            wide = None
+            if _amx.kernel() is not None:
+                wide = _amx.AmxLinear(w, model.bias, block).eval()
             return _q4.Q4Linear(
-                model.qweight, model.scales, effective, model.bias, block
+                model.qweight, model.scales, effective, model.bias, block, wide
             ).eval()
         layer = torch.nn.Linear(w.shape[1], w.shape[0], bias=False, device="meta")
         layer.weight = torch.nn.Parameter(effective, requires_grad=False)
         layer.bias = model.bias
         return layer.eval()
     if isinstance(model, runtime.PackedQuantTiedLMHead):
-        return _q4.head(model)
+        wide = None
+        if _amx.kernel() is not None:
+            wide = lambda w, b, h: _amx.AmxLinear(w, b, h).eval()
+        return _q4.head(model, wide)
     if (
         path.startswith("alignment_head.")
         and _amx.kernel() is not None
@@ -111,10 +118,26 @@ def fold(model, path=""):
             return _amx.AmxConv1d(model).eval()
         if isinstance(model, torch.nn.Linear):
             return _amx.AmxLinear(model.weight, model.bias).eval()
+    kind = type(model).__name__
+    if (
+        kind == "CohereAsrV2EncoderFeedForward"
+        and path.startswith("model.encoder.")
+        and _amx.fusable([model.gate_proj, model.up_proj])
+    ):
+        down = fold(model.down_proj, f"{path}down_proj.")
+        return _amx.FeedForward(model, model.gate_proj, model.up_proj, down).eval()
     result = fork(model)
     for name, module in model.named_children():
         setattr(result, name, fold(module, f"{path}{name}."))
-    if type(model).__name__ == "CohereAsrV2EncoderSubsamplingConv2D":
+    if (
+        kind == "CohereAsrV2EncoderAttention"
+        and path.startswith("model.encoder.")
+        and _amx.fusable([model.q_proj, model.k_proj, model.v_proj])
+    ):
+        result.q_proj, result.k_proj, result.v_proj = _amx.fuse_projections(
+            [model.q_proj, model.k_proj, model.v_proj]
+        )
+    if kind == "CohereAsrV2EncoderSubsamplingConv2D":
         return ChannelsLastSubsampler(result).eval()
     return result
 

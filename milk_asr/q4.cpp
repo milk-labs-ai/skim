@@ -6,6 +6,8 @@
 #include <immintrin.h>
 #include <stdint.h>
 
+#include "fwht.h"
+
 namespace {
 
 template <int MB>
@@ -49,34 +51,13 @@ typedef void (*Fn)(int, int, const float*, const uint8_t*, const float*, float*,
 const Fn table[9] = {nullptr,  rows<1>, rows<2>, rows<3>, rows<4>,
                      rows<5>, rows<6>, rows<7>, rows<8>};
 
-// In-register butterfly for distances 1, 2, 4 and 8 within 16 lanes.
-inline __m512 butterfly(__m512 a, int s) {
-  const __m512i lane = _mm512_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11,
-                                         12, 13, 14, 15);
-  const __m512i partner = _mm512_xor_si512(lane, _mm512_set1_epi32(s));
-  const __mmask16 upper = _mm512_test_epi32_mask(lane, _mm512_set1_epi32(s));
-  __m512 b = _mm512_permutexvar_ps(partner, a);
-  // Lower lane i: x_i + x_{i+s}. Upper lane i: x_{i-s} - x_i.
-  return _mm512_mask_sub_ps(_mm512_add_ps(a, b), upper, b, a);
-}
-
-// Normalized Walsh-Hadamard transform of each 128-value block, natural (Sylvester) order.
+// Normalized Walsh-Hadamard transform of each 128-value block.
 void hadamard(int M, int K, const float* x, float* out) {
-  const __m512 norm = _mm512_set1_ps(0.08838834764831845f);
   for (size_t b = 0; b < (size_t)M * K; b += 128) {
     __m512 v[8];
     for (int j = 0; j < 8; ++j) v[j] = _mm512_loadu_ps(x + b + 16 * j);
-    for (int s = 1; s < 16; s <<= 1)
-      for (int j = 0; j < 8; ++j) v[j] = butterfly(v[j], s);
-    for (int s = 1; s < 8; s <<= 1)
-      for (int j = 0; j < 8; ++j)
-        if (!(j & s)) {
-          __m512 lo = v[j], hi = v[j + s];
-          v[j] = _mm512_add_ps(lo, hi);
-          v[j + s] = _mm512_sub_ps(lo, hi);
-        }
-    for (int j = 0; j < 8; ++j)
-      _mm512_storeu_ps(out + b + 16 * j, _mm512_mul_ps(v[j], norm));
+    skim::rotate128(v);
+    for (int j = 0; j < 8; ++j) _mm512_storeu_ps(out + b + 16 * j, v[j]);
   }
 }
 

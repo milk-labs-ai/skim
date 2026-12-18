@@ -15,9 +15,10 @@ from pathlib import Path
 
 import torch
 
-from . import _q4
+from . import _q4, runtime
 
-PAIRS = {2: ((0, 0), (0, 1), (1, 0), (1, 1), (2, 0)), 1: ((0, 0), (1, 0), (2, 0))}
+# Grouped by weight part so each part's tiles load once per K step.
+PAIRS = {2: ((0, 0), (1, 0), (2, 0), (1, 1), (0, 1)), 1: ((0, 0), (1, 0), (2, 0))}
 KC, MC = 768, 192
 
 
@@ -58,9 +59,10 @@ def kernel():
             return None
         lib = ct.CDLL(str(lib))
     lib.amx_init.restype = ct.c_int
-    lib.amx_split.argtypes = [ct.c_int] * 4 + [ct.c_void_p] * 2
+    lib.amx_prep.argtypes = [ct.c_int] * 3 + [ct.c_long] + [ct.c_int] * 2 + [ct.c_void_p] * 2
+    lib.amx_prep.restype = ct.c_int
     lib.amx_gemm.argtypes = (
-        [ct.c_int] * 3 + [ct.c_void_p] * 2 + [ct.c_int] + [ct.c_void_p] * 2 + [ct.c_int] * 2
+        [ct.c_int] * 3 + [ct.c_void_p] * 2 + [ct.c_int] + [ct.c_void_p] * 3 + [ct.c_int] * 2
     )
     lib.amx_gemm.restype = ct.c_int
     if not lib.amx_init():
@@ -72,6 +74,16 @@ def enable():
     """Request tile state in this process. Call in each worker after fork."""
     lib = kernel()
     return lib is not None and bool(lib.amx_init())
+
+
+_scratch = [torch.empty(0, dtype=torch.int16)]
+
+
+def scratch(n):
+    """Reusable limb buffer. Each worker process runs one product at a time."""
+    if _scratch[0].numel() < n:
+        _scratch[0] = torch.empty(n, dtype=torch.int16)
+    return _scratch[0]
 
 
 def split(weight):
@@ -108,25 +120,27 @@ class AmxLinear(torch.nn.Module):
             )
         self.packed = torch.stack(blocks).view(torch.int16)
         self.pairs = torch.tensor(PAIRS[len(parts)], dtype=torch.uint8).flatten()
-        self.bias = bias.float() if bias is not None else None
+        self.bias = None
+        if bias is not None:
+            self.bias = torch.nn.functional.pad(bias.float(), (0, self.padded - n))
         self.hadamard = hadamard
         self.lib = kernel()
-        self.q4 = _q4.kernel()
 
     def forward(self, x):
         shape = x.shape[:-1]
         k = self.in_features
-        rows = x.reshape(-1, k).contiguous()
+        rows = x.reshape(-1, k)
+        if rows.stride(1) != 1 or x.dtype != torch.float32:
+            rows = rows.float().contiguous()
         m = rows.shape[0]
-        if self.hadamard > 1:
-            rotated = torch.empty_like(rows)
-            self.q4.q4_hadamard(m, k, rows.data_ptr(), rotated.data_ptr())
-            rows = rotated
         mp = -(-m // 16) * 16
-        limbs = torch.empty(3 * mp * k, dtype=torch.int16)
-        self.lib.amx_split(m, mp, k, 3, rows.data_ptr(), limbs.data_ptr())
+        limbs = scratch(3 * mp * k)
+        ok = self.lib.amx_prep(
+            m, mp, k, rows.stride(0), int(self.hadamard > 1), 3,
+            rows.data_ptr(), limbs.data_ptr(),
+        )
         out = torch.empty(mp, self.padded)
-        ok = self.lib.amx_gemm(
+        ok = ok and self.lib.amx_gemm(
             mp,
             self.padded,
             k,
@@ -134,6 +148,7 @@ class AmxLinear(torch.nn.Module):
             self.packed.data_ptr(),
             len(self.pairs) // 2,
             self.pairs.data_ptr(),
+            self.bias.data_ptr() if self.bias is not None else None,
             out.data_ptr(),
             KC,
             MC,
@@ -141,9 +156,7 @@ class AmxLinear(torch.nn.Module):
         if not ok:
             raise RuntimeError("AMX kernel rejected its inputs")
         y = out[:m, : self.out_features]
-        if self.bias is not None:
-            y = y + self.bias
-        elif self.padded != self.out_features or mp != m:
+        if self.padded != self.out_features:
             y = y.contiguous()
         return y.reshape(*shape, self.out_features)
 
@@ -187,3 +200,94 @@ class AmxTimeHead(torch.nn.Module):
 
     def forward(self, hidden_states):
         return self.linear(hidden_states)
+
+
+def exact(layer):
+    """Exact FP32 weight of a packed release layer, before its input rotation."""
+    return layer.dequantize(torch.float32)
+
+
+class FeedForward(torch.nn.Module):
+    """SwiGLU feed-forward with one product for the gate and up projections."""
+
+    def __init__(self, original, gate, up, down):
+        super().__init__()
+        self.width = gate.out_features
+        weight = torch.cat([exact(gate), exact(up)])
+        bias = None
+        if gate.bias is not None or up.bias is not None:
+            bias = torch.cat([gate.bias, up.bias])
+        self.gate_up = AmxLinear(weight, bias, gate.hadamard_block)
+        self.down = down
+        self.act_fn = original.act_fn
+
+    def forward(self, x):
+        both = self.gate_up(x)
+        gate, up = both[..., : self.width], both[..., self.width :]
+        # The stock module computes act_fn(gate) * up. Reuse the product's storage.
+        if isinstance(self.act_fn, torch.nn.SiLU) or type(self.act_fn).__name__ == "SiLUActivation":
+            torch.nn.functional.silu(gate, inplace=True)
+        else:
+            gate.copy_(self.act_fn(gate))
+        gate.mul_(up)
+        return self.down(gate)
+
+
+class Shared:
+    """One product for several projections of the same input tensor.
+
+    The stock attention projects one tensor three times in a row. The last slice
+    clears the cache, so a later call never reuses another input's product.
+    """
+
+    def __init__(self, linear):
+        self.linear = linear
+        self.source = None
+        self.value = None
+
+    def __call__(self, x):
+        if self.source is not x:
+            self.value = self.linear(x)
+            self.source = x
+        return self.value
+
+    def clear(self):
+        self.source = self.value = None
+
+
+class Slice(torch.nn.Module):
+    def __init__(self, shared, start, stop, last=False):
+        super().__init__()
+        self.shared = shared
+        self.start, self.stop, self.last = start, stop, last
+
+    def forward(self, x):
+        y = self.shared(x)[..., self.start : self.stop]
+        if self.last:
+            self.shared.clear()
+        return y
+
+
+def fuse_projections(layers):
+    """Replace same-input projections with slices of one AMX product."""
+    weight = torch.cat([exact(l) for l in layers])
+    if any(l.bias is not None for l in layers):
+        bias = torch.cat(
+            [l.bias if l.bias is not None else torch.zeros(l.out_features) for l in layers]
+        )
+    else:
+        bias = None
+    shared = Shared(AmxLinear(weight, bias, layers[0].hadamard_block).eval())
+    out, start = [], 0
+    for i, l in enumerate(layers):
+        out.append(Slice(shared, start, start + l.out_features, i == len(layers) - 1))
+        start += l.out_features
+    return out
+
+
+def fusable(layers):
+    return (
+        kernel() is not None
+        and all(isinstance(l, runtime.PackedQuantLinear) and _q4.usable(l) for l in layers)
+        and len({(l.in_features, l.hadamard_block) for l in layers}) == 1
+    )
