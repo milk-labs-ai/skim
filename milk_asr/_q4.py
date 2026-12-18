@@ -49,10 +49,11 @@ def kernel():
             )
         except (OSError, subprocess.CalledProcessError):
             return None
-        fn = ct.CDLL(str(lib)).q4_gemm
-    fn.argtypes = [ct.c_int] * 3 + [ct.c_void_p] * 4
-    fn.restype = ct.c_int
-    return fn
+        lib = ct.CDLL(str(lib))
+    lib.q4_gemm.argtypes = [ct.c_int] * 3 + [ct.c_void_p] * 4
+    lib.q4_hadamard.argtypes = [ct.c_int] * 2 + [ct.c_void_p] * 2
+    lib.q4_gemm.restype = lib.q4_hadamard.restype = ct.c_int
+    return lib
 
 
 def pack(qweight, n, k):
@@ -70,19 +71,22 @@ class Q4Linear(torch.nn.Module):
         self.dense = dense
         self.bias = bias
         self.hadamard = hadamard
-        self.fn = kernel()
+        self.lib = kernel()
 
     def forward(self, x):
         shape = x.shape[:-1]
         rows = x.reshape(-1, self.in_features)
         if rows.shape[0] > ROWS or x.dtype != torch.float32:
             return F.linear(x, self.dense, self.bias)
-        if self.hadamard > 1:
-            rows = runtime._apply_block_hadamard(rows, self.hadamard)
         rows = rows.contiguous()
-        y = rows.new_empty(rows.shape[0], self.out_features)
-        self.fn(
-            rows.shape[0],
+        m = rows.shape[0]
+        if self.hadamard > 1:
+            rotated = torch.empty_like(rows)
+            self.lib.q4_hadamard(m, self.in_features, rows.data_ptr(), rotated.data_ptr())
+            rows = rotated
+        y = rows.new_empty(m, self.out_features)
+        self.lib.q4_gemm(
+            m,
             self.out_features,
             self.in_features,
             rows.data_ptr(),

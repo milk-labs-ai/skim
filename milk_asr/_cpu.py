@@ -5,6 +5,7 @@ import multiprocessing as mp
 import torch
 from . import _q4, policy, runtime
 from ._capture import Capture
+from ._subsample import ChannelsLastSubsampler
 
 
 def run(model, proc, audio, timestamps):
@@ -95,6 +96,8 @@ def fold(model, path=""):
     result = fork(model)
     for name, module in model.named_children():
         setattr(result, name, fold(module, f"{path}{name}."))
+    if type(model).__name__ == "CohereAsrV2EncoderSubsamplingConv2D":
+        return ChannelsLastSubsampler(result).eval()
     return result
 
 
