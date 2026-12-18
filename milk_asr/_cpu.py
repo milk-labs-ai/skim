@@ -3,7 +3,7 @@
 from copy import copy
 import multiprocessing as mp
 import torch
-from . import policy, runtime
+from . import _q4, policy, runtime
 from ._capture import Capture
 
 
@@ -69,7 +69,7 @@ def projected(model):
 
 
 @torch.inference_mode()
-def fold(model):
+def fold(model, path=""):
     """Copy only affected module branches. Keep release weights unchanged."""
     if isinstance(model, runtime.PackedQuantLinear) and model.hadamard_block > 1:
         w = model.dequantize(torch.float32)
@@ -81,13 +81,20 @@ def fold(model):
         effective = runtime._apply_block_hadamard(w, block)
         if model.inv_scale is not None:
             effective.mul_(model.inv_scale)
+        if path.startswith("model.decoder.") and _q4.usable(model):
+            # Decoding steps stream the packed bytes. Larger inputs use `effective`.
+            return _q4.Q4Linear(
+                model.qweight, model.scales, effective, model.bias, block
+            ).eval()
         layer = torch.nn.Linear(w.shape[1], w.shape[0], bias=False, device="meta")
         layer.weight = torch.nn.Parameter(effective, requires_grad=False)
         layer.bias = model.bias
         return layer.eval()
+    if isinstance(model, runtime.PackedQuantTiedLMHead):
+        return _q4.head(model)
     result = fork(model)
     for name, module in model.named_children():
-        setattr(result, name, fold(module))
+        setattr(result, name, fold(module, f"{path}{name}."))
     return result
 
 

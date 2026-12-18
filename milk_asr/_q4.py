@@ -1,0 +1,121 @@
+"""Small-batch decoder projections read directly from the release's 4-bit weights.
+
+Each decoding step multiplies a few rows by every decoder matrix and the tied output
+table. In FP32 that streams about 300 MB of unpacked weights per step. This kernel
+reads the packed bytes instead and reconstructs each weight exactly in registers.
+Larger inputs, such as the decoder prompt and encoder states, keep the dense path.
+"""
+
+import ctypes as ct
+import subprocess
+import tempfile
+from functools import lru_cache
+from pathlib import Path
+
+import torch
+import torch.nn.functional as F
+
+from . import runtime
+
+ROWS = 8
+
+
+@lru_cache(maxsize=1)
+def kernel():
+    """Return the compiled kernel, or None when this CPU or toolchain cannot run it."""
+    try:
+        flags = Path("/proc/cpuinfo").read_text().split()
+    except OSError:
+        return None
+    if "avx512f" not in flags:
+        return None
+    with tempfile.TemporaryDirectory() as tmp:
+        lib = Path(tmp) / "q4.so"
+        try:
+            subprocess.run(
+                [
+                    "g++",
+                    "-O3",
+                    "-mavx512f",
+                    "-ffp-contract=off",
+                    "-fPIC",
+                    "-shared",
+                    str(Path(__file__).with_name("q4.cpp")),
+                    "-o",
+                    str(lib),
+                ],
+                check=True,
+                capture_output=True,
+            )
+        except (OSError, subprocess.CalledProcessError):
+            return None
+        fn = ct.CDLL(str(lib)).q4_gemm
+    fn.argtypes = [ct.c_int] * 3 + [ct.c_void_p] * 4
+    fn.restype = ct.c_int
+    return fn
+
+
+def pack(qweight, n, k):
+    """Reorder release nibbles so each 64-byte group expands without shuffles."""
+    q = runtime._unpack_nbit(qweight, 4, n * k).to(torch.uint8).reshape(n, k // 128, 2, 64)
+    return (q[:, :, 0] | (q[:, :, 1] << 4)).contiguous()
+
+
+class Q4Linear(torch.nn.Module):
+    def __init__(self, qweight, scales, dense, bias, hadamard):
+        super().__init__()
+        self.out_features, self.in_features = dense.shape
+        self.packed = pack(qweight, self.out_features, self.in_features)
+        self.scales = scales.float().contiguous()
+        self.dense = dense
+        self.bias = bias
+        self.hadamard = hadamard
+        self.fn = kernel()
+
+    def forward(self, x):
+        shape = x.shape[:-1]
+        rows = x.reshape(-1, self.in_features)
+        if rows.shape[0] > ROWS or x.dtype != torch.float32:
+            return F.linear(x, self.dense, self.bias)
+        if self.hadamard > 1:
+            rows = runtime._apply_block_hadamard(rows, self.hadamard)
+        rows = rows.contiguous()
+        y = rows.new_empty(rows.shape[0], self.out_features)
+        self.fn(
+            rows.shape[0],
+            self.out_features,
+            self.in_features,
+            rows.data_ptr(),
+            self.packed.data_ptr(),
+            self.scales.data_ptr(),
+            y.data_ptr(),
+        )
+        if self.bias is not None:
+            y += self.bias
+        return y.reshape(*shape, self.out_features)
+
+
+def usable(layer):
+    return (
+        kernel() is not None
+        and layer.bits == 4
+        and layer.group_size == 128
+        and layer.sym
+        and layer.in_features % 128 == 0
+        and getattr(layer, "inv_scale", None) is None
+        and layer.hadamard_block in (0, 1, 128)
+    )
+
+
+def head(lm):
+    """Tied output table: same packing, no rotation."""
+    shared = lm.shared
+    if kernel() is None or shared.bits != 4 or shared.group_size != 128:
+        return lm
+    return Q4Linear(
+        shared.qweight,
+        shared.scales,
+        shared.dequantize(torch.float32),
+        lm.bias,
+        0,
+    ).eval()
