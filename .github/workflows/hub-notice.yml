@@ -1,0 +1,47 @@
+name: Sync Skim attribution to Hugging Face
+on:
+  push:
+    branches: [publish/hub-notice]
+    paths: [.github/workflows/hub-notice.yml]
+permissions:
+  contents: read
+jobs:
+  notice:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 478662c7eab677896a166afac681a4a1a4de60d8
+          persist-credentials: false
+      - run: |
+          echo '2101cb76d7873d86e308a17ad54ff363ce0f8232740c2dd81fa2846e152a80fe  NOTICE.md' | sha256sum -c -
+          python -m pip install -q huggingface_hub==2.7.0
+      - name: Sync only NOTICE.md and verify all other files and tags
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        run: |
+          python -I - <<'PY'
+          import hashlib, pathlib
+          from huggingface_hub import HfApi, CommitOperationAdd
+          repo = "milk-labs/skim-0.5_cohere-transcribe-2.0-nano"
+          parent = "f53d1219ab322cffc949e7c2755471ad3290bd77"
+          path = "NOTICE.md"
+          data = pathlib.Path(path).read_bytes()
+          assert hashlib.sha256(data).hexdigest() == "2101cb76d7873d86e308a17ad54ff363ce0f8232740c2dd81fa2846e152a80fe"
+          api = HfApi()
+          def tags():
+              return {r.name:r.target_commit for r in api.list_repo_refs(repo).tags}
+          def files(rev):
+              return {f.rfilename:f.blob_id for f in api.model_info(repo,revision=rev,files_metadata=True).siblings}
+          old_tags = tags()
+          before = files(parent)
+          assert api.model_info(repo).sha == parent == old_tags["v0.5.4"]
+          oid = api.create_commit(repo_id=repo,revision="main",parent_commit=parent,
+              operations=[CommitOperationAdd(path_in_repo=path,path_or_fileobj=data)],
+              commit_message="Credit Milk Labs for Skim R2a quantization in NOTICE.md").oid
+          before[path] = "596cf3c6a922204d3183c22a8f17053885618c74"
+          assert files(oid) == before and tags() == old_tags
+          assert api.model_info(repo).sha == oid
+          print("Verified NOTICE.md only, tags unchanged",oid)
+          PY
