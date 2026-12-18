@@ -1,0 +1,9 @@
+/.venv-*/
+/skim/
+/one/
+/recognize.py
+/mbr_decode.py
+/speech.parquet
+/__pycache__/
+/mbr_cpu.py
+.ruff_cache/
