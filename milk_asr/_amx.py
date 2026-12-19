@@ -25,7 +25,15 @@ from . import _q4, runtime
 PAIRS = {2: ((0, 0), (1, 0), (2, 0), (1, 1), (0, 1)), 1: ((0, 0), (1, 0), (2, 0))}
 KC, MC = 768, 192
 NC = 512
+# A chunk of NC columns stays in L2 while every row block passes over it. Past this
+# input width a chunk would not fit, so it has half the columns.
+WIDE = 1024
 GROUP = 128
+
+
+def chunk(k):
+    """Columns per weight chunk for k inputs."""
+    return NC // 2 if k > WIDE else NC
 
 
 @lru_cache(maxsize=1)
@@ -186,10 +194,11 @@ class AmxLinear(torch.nn.Module):
         if factored is not None:
             q, scales = factored
             q = torch.nn.functional.pad(q, (0, 0, 0, pad)).bfloat16()
-            # Chunks of NC columns, each [K/128][N/16][K step][16][2] in read order.
+            # Chunks of nc columns, each [K/128][N/16][K step][16][2] in read order.
+            self.nc = chunk(k)
             self.packed = torch.cat([
                 c.reshape(-1, 16, k // 128, 4, 16, 2).permute(2, 0, 3, 4, 1, 5).flatten()
-                for c in q.split(NC)
+                for c in q.split(self.nc)
             ]).view(torch.int16)
             # [K/128][N]: one group's scales for 32 columns are contiguous.
             self.scales = torch.nn.functional.pad(scales.float(), (0, 0, 0, pad)).t().contiguous()
@@ -258,7 +267,7 @@ class AmxLinear(torch.nn.Module):
         if self.scales is not None:
             ok = self.lib.amx_gemm_q(
                 mp, self.padded, k, limbs.data_ptr(), self.packed.data_ptr(),
-                self.scales.data_ptr(), bias, out.data_ptr(), NC,
+                self.scales.data_ptr(), bias, out.data_ptr(), self.nc,
             )
         else:
             ok = self.lib.amx_gemm(
@@ -476,7 +485,7 @@ class FeedForward(torch.nn.Module):
             self.fused
             and down.scales is not None
             and self.width % 128 == 0
-            and NC % 256 == 0
+            and chunk(weight.shape[1]) % 256 == 0
             and factor(weight.float(), scales) is not None
         )
         if self.direct:
@@ -495,7 +504,7 @@ class FeedForward(torch.nn.Module):
             ok = up.lib.amx_gemm_q_swiglu(
                 m, mp, up.padded, up.in_features, limbs.data_ptr(), up.packed.data_ptr(),
                 up.scales.data_ptr(), up.bias.data_ptr() if up.bias is not None else None,
-                int(self.down.hadamard > 1), mid.data_ptr(), NC,
+                int(self.down.hadamard > 1), mid.data_ptr(), up.nc,
             )
             if not ok:
                 raise RuntimeError("AMX kernel rejected its inputs")
