@@ -6,6 +6,10 @@ import torch
 from . import _amx, _q4, policy, runtime
 from ._capture import Capture
 from ._subsample import ChannelsLastSubsampler
+from transformers import AttentionInterface
+
+# Attention function name for folded decoder attention modules.
+DECODE_ATTENTION = "skim_cpu_decode"
 
 
 def run(model, proc, audio, timestamps):
@@ -163,6 +167,17 @@ def fold(model, path=""):
         layers = [model.q_proj, model.k_proj, model.v_proj]
         shared = _amx.Shared(_q4.fuse(layers, wide))
         result.q_proj, result.k_proj, result.v_proj = _amx.slices(shared, layers)
+    if (
+        kind in ("CohereAsrV2Attention", "CohereAsrV2CrossAttention")
+        and path.startswith("model.decoder.")
+        and _q4.kernel() is not None
+        and getattr(model.config, "_attn_implementation", None) == "sdpa"
+    ):
+        # Decoding steps attend with one query row per head. Only these modules see
+        # the change: the decoder still builds its masks for SDPA.
+        AttentionInterface.register(DECODE_ATTENTION, _q4.attention)
+        result.config = copy(model.config)
+        result.config._attn_implementation = DECODE_ATTENTION
     if kind == "CohereAsrV2EncoderSubsamplingConv2D":
         return ChannelsLastSubsampler(result).eval()
     return result

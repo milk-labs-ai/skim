@@ -57,7 +57,72 @@ def kernel():
         [ct.c_int] * 3 + [ct.c_void_p, ct.c_long, ct.c_int] + [ct.c_void_p] * 4
     )
     lib.q4_linear.restype = ct.c_int
+    lib.attn_decode.argtypes = (
+        [ct.c_int] * 5 + [ct.c_void_p, ct.c_long, ct.c_long]
+        + ([ct.c_void_p] + [ct.c_long] * 3) * 2
+        + [ct.c_void_p, ct.c_long, ct.c_long, ct.c_float, ct.c_void_p]
+    )
+    lib.attn_decode.restype = ct.c_int
     return lib
+
+
+def attention(module, query, key, value, attention_mask, dropout=0.0, scaling=None, **kwargs):
+    """Attention for transformers' interface. A decoding step's single query row per
+    head runs in one compiled loop; anything else uses the stock SDPA function. With
+    one query row, the stock function attends to every unmasked key, as here."""
+    from transformers.integrations.sdpa_attention import sdpa_attention_forward
+
+    lib = kernel()
+    b, h, q_len, d = query.shape
+    mask = attention_mask
+    if (
+        lib is None
+        or q_len != 1
+        or dropout
+        or kwargs.get("sliding_window")
+        or kwargs.get("softcap") is not None
+        or kwargs.get("position_bias") is not None
+        or kwargs.get("output_attentions")
+        or query.dtype != torch.float32
+        or key.dtype != torch.float32
+        or value.dtype != torch.float32
+        or key.shape[0] != b
+        or value.shape[:3] != key.shape[:3]
+        or key.shape[3] != d
+        or value.shape[3] != d
+        or h % key.shape[1]
+        or d % 16
+        or d > 256
+        or query.stride(3) != 1
+        or key.stride(3) != 1
+        or value.stride(3) != 1
+        or (
+            mask is not None
+            and (mask.dtype != torch.bool or mask.dim() != 4 or mask.shape[1:3] != (1, 1)
+                 or mask.shape[0] not in (1, b) or mask.shape[3] != key.shape[2])
+        )
+    ):
+        return sdpa_attention_forward(
+            module, query, key, value, attention_mask, dropout=dropout, scaling=scaling, **kwargs
+        )
+    if scaling is None:
+        scaling = d**-0.5
+    t = key.shape[2]
+    out = torch.empty(b, 1, h, d)
+    mptr, mb, mt = None, 0, 0
+    if mask is not None:
+        m = mask.view(torch.uint8)
+        mptr, mb, mt = m.data_ptr(), m.stride(0) if m.shape[0] == b else 0, m.stride(3)
+    ok = lib.attn_decode(
+        b, h, key.shape[1], t, d,
+        query.data_ptr(), query.stride(0), query.stride(1),
+        key.data_ptr(), key.stride(0), key.stride(1), key.stride(2),
+        value.data_ptr(), value.stride(0), value.stride(1), value.stride(2),
+        mptr, mb, mt, scaling, out.data_ptr(),
+    )
+    if not ok:
+        raise RuntimeError("Attention kernel rejected its inputs")
+    return out, None
 
 
 def pack(qweight, n, k):
