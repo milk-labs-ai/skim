@@ -79,6 +79,8 @@ def kernel():
     lib.amx_gemm.restype = ct.c_int
     lib.amx_gemm_q.argtypes = [ct.c_int] * 3 + [ct.c_void_p] * 5 + [ct.c_int]
     lib.amx_gemm_q.restype = ct.c_int
+    lib.amx_gemm_q_swiglu.argtypes = [ct.c_int] * 4 + [ct.c_void_p] * 4 + [ct.c_int, ct.c_void_p, ct.c_int]
+    lib.amx_gemm_q_swiglu.restype = ct.c_int
     lib.sub_front.argtypes = [ct.c_int] * 4 + [ct.c_void_p] * 8
     lib.sub_depthwise.argtypes = [ct.c_int] * 4 + [ct.c_void_p] * 5
     lib.sub_mask_silu.argtypes = [ct.c_int] * 3 + [ct.c_void_p] * 2
@@ -96,14 +98,15 @@ def enable():
     return lib is not None and bool(lib.amx_init())
 
 
-_scratch = [torch.empty(0, dtype=torch.int16)]
+_scratch = [torch.empty(0, dtype=torch.int16), torch.empty(0, dtype=torch.int16)]
 
 
-def scratch(n):
-    """Reusable limb buffer. Each worker process runs one product at a time."""
-    if _scratch[0].numel() < n:
-        _scratch[0] = torch.empty(n, dtype=torch.int16)
-    return _scratch[0]
+def scratch(n, slot=0):
+    """Reusable limb buffer. Each worker process runs one product at a time; a fused
+    feed-forward keeps its second product's limbs in slot 1."""
+    if _scratch[slot].numel() < n:
+        _scratch[slot] = torch.empty(n, dtype=torch.int16)
+    return _scratch[slot]
 
 
 def factor(weight, scales):
@@ -165,11 +168,12 @@ class AmxLinear(torch.nn.Module):
         self.scales = None
         if factored is not None:
             q, scales = factored
-            q = torch.nn.functional.pad(q, (0, 0, 0, pad))
-            self.packed = (
-                q.bfloat16().view(self.padded // 16, 16, k // 2, 2)
-                .permute(0, 2, 1, 3).contiguous().view(torch.int16)
-            )
+            q = torch.nn.functional.pad(q, (0, 0, 0, pad)).bfloat16()
+            # Chunks of NC columns, each [K/128][N/16][K step][16][2] in read order.
+            self.packed = torch.cat([
+                c.reshape(-1, 16, k // 128, 4, 16, 2).permute(2, 0, 3, 4, 1, 5).flatten()
+                for c in q.split(NC)
+            ]).view(torch.int16)
             # [K/128][N]: one group's scales for 32 columns are contiguous.
             self.scales = torch.nn.functional.pad(scales.float(), (0, 0, 0, pad)).t().contiguous()
             return
@@ -200,6 +204,10 @@ class AmxLinear(torch.nn.Module):
         self.mode = 2
 
     def forward(self, x):
+        return self.product(*self.split(x))
+
+    def split(self, x):
+        """Limbs of the input rows: (limbs, rows, padded rows, leading shape)."""
         shape = x.shape[:-1]
         k = self.in_features
         rows = x.reshape(-1, 2 * k if self.mode == 2 else k)
@@ -220,14 +228,22 @@ class AmxLinear(torch.nn.Module):
                 m, mp, k, rows.stride(0), int(self.hadamard > 1), 3,
                 rows.data_ptr(), limbs.data_ptr(),
             )
+        if not ok:
+            raise RuntimeError("AMX kernel rejected its inputs")
+        return limbs, m, mp, shape
+
+    def product(self, limbs, m, mp, shape):
+        """y from the limbs of its input rows."""
+        k = self.in_features
         out = torch.empty(mp, self.padded)
         bias = self.bias.data_ptr() if self.bias is not None else None
-        if ok and self.scales is not None:
+        ok = True
+        if self.scales is not None:
             ok = self.lib.amx_gemm_q(
                 mp, self.padded, k, limbs.data_ptr(), self.packed.data_ptr(),
                 self.scales.data_ptr(), bias, out.data_ptr(), NC,
             )
-        elif ok:
+        else:
             ok = self.lib.amx_gemm(
                 mp, self.padded, k, limbs.data_ptr(), self.packed.data_ptr(),
                 len(self.pairs) // 2, self.pairs.data_ptr(), bias, out.data_ptr(),
@@ -298,7 +314,6 @@ class FeedForward(torch.nn.Module):
         if gate.bias is not None or up.bias is not None:
             bias = torch.cat([gate.bias, up.bias])
         scales = torch.cat([gate.scales, up.scales])
-        self.gate_up = AmxLinear(weight, bias, gate.hadamard_block, scales)
         self.down = down
         self.act_fn = original.act_fn
         self.fused = (
@@ -307,10 +322,36 @@ class FeedForward(torch.nn.Module):
             and down.in_features == self.width
             and (isinstance(self.act_fn, torch.nn.SiLU) or type(self.act_fn).__name__ == "SiLUActivation")
         )
+        # With the SwiGLU in the first product's epilogue, its gate and up columns
+        # are interleaved in 16-column blocks and its output is the second's limbs.
+        self.direct = (
+            self.fused
+            and down.scales is not None
+            and self.width % 128 == 0
+            and NC % 256 == 0
+            and factor(weight.float(), scales) is not None
+        )
+        if self.direct:
+            order = torch.arange(2 * self.width).view(2, -1, 16).transpose(0, 1).flatten()
+            weight, scales = weight[order], scales[order]
+            bias = bias[order] if bias is not None else None
+        self.gate_up = AmxLinear(weight, bias, gate.hadamard_block, scales)
         if self.fused:
             down.absorb_swiglu()
 
     def forward(self, x):
+        if self.direct:
+            up = self.gate_up
+            limbs, m, mp, shape = up.split(x)
+            mid = scratch(3 * mp * self.width, 1)
+            ok = up.lib.amx_gemm_q_swiglu(
+                m, mp, up.padded, up.in_features, limbs.data_ptr(), up.packed.data_ptr(),
+                up.scales.data_ptr(), up.bias.data_ptr() if up.bias is not None else None,
+                int(self.down.hadamard > 1), mid.data_ptr(), NC,
+            )
+            if not ok:
+                raise RuntimeError("AMX kernel rejected its inputs")
+            return self.down.product(mid, m, mp, shape)
         both = self.gate_up(x)
         if self.fused:
             return self.down(both)

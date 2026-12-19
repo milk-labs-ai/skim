@@ -4,6 +4,7 @@
 // accumulate in FP32, so the result tracks an FP32 matrix product.
 #include <immintrin.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/syscall.h>
 #include <unistd.h>
@@ -251,13 +252,16 @@ extern "C" int amx_gemm(int Mp, int N, int K, const uint16_t* A,
 namespace {
 
 // One group of one 16- or 32-row by 32-column block, added to C.
+// tiles: the group's eight B tiles for these 32 columns, four k steps of each half.
+// Also issues `ahead` L2 prefetches from *pf, up to end, between its k steps.
 template <int MB>
 inline void qgroup(int K, int N, int n, int m, int g, const uint16_t* A,
-                   size_t aplane, const uint16_t* B, const float* S,
-                   const float* bias, float* C) {
+                   size_t aplane, const uint16_t* tiles, const float* S,
+                   const float* bias, float* c, size_t ldc, const char*& pf,
+                   const char* end, int ahead) {
   alignas(64) float t[2 * MB][16][16];
-  const uint16_t* b0 = B + (size_t)(n / 16) * K * 16;
-  const uint16_t* b1 = b0 + (size_t)K * 16;
+  const uint16_t* b0 = tiles;
+  const uint16_t* b1 = tiles + 4 * 512;
   _tile_zero(0);
   _tile_zero(1);
   if (MB == 2) {
@@ -265,8 +269,9 @@ inline void qgroup(int K, int N, int n, int m, int g, const uint16_t* A,
     _tile_zero(3);
   }
   for (int k = 128 * g; k < 128 * g + 128; k += 32) {
-    _tile_loadd(6, b0 + (size_t)k * 16, 64);
-    _tile_loadd(7, b1 + (size_t)k * 16, 64);
+    for (int i = 0; i < ahead && pf < end; ++i, pf += 64) _mm_prefetch(pf, _MM_HINT_T1);
+    _tile_loadd(6, b0 + (k & 127) * 16, 64);
+    _tile_loadd(7, b1 + (k & 127) * 16, 64);
     for (int l = 0; l < 3; ++l) {
       const uint16_t* a = A + l * aplane + (size_t)m * K + (size_t)k * 16;
       _tile_loadd(4, a, 64);
@@ -292,11 +297,10 @@ inline void qgroup(int K, int N, int n, int m, int g, const uint16_t* A,
     b[0] = _mm512_loadu_ps(bias + n);
     b[1] = _mm512_loadu_ps(bias + n + 16);
   }
-  float* c = C + (size_t)m * N + n;
   for (int h = 0; h < MB; ++h)
     for (int r = 0; r < 16; ++r)
       for (int j = 0; j < 2; ++j) {
-        float* at = c + (size_t)(16 * h + r) * N + 16 * j;
+        float* at = c + (size_t)(16 * h + r) * ldc + 16 * j;
         __m512 prior = g == 0 ? b[j] : _mm512_loadu_ps(at);
         _mm512_storeu_ps(at, _mm512_fmadd_ps(_mm512_load_ps(t[2 * h + j][r]),
                                              s[j], prior));
@@ -306,8 +310,11 @@ inline void qgroup(int K, int N, int n, int m, int g, const uint16_t* A,
 }  // namespace
 
 // C[Mp,N] = bias + A * W^T for 4-bit release weights W = (q - 8) * S, group 128.
-// B holds the integers q - 8 as BF16, blocked [N/16][K/2][16][2], so a single part
-// is exact and each tile product needs only the three activation limbs. Tiles sum
+// B holds the integers q - 8 as BF16, so a single part is exact and each tile
+// product needs only the three activation limbs. B is stored in chunks of nc
+// columns (the last may be narrower), each chunk [K/128][16-column block][K step
+// of 32][16][2] in the order the kernel reads it, so the first pass over a chunk
+// streams it from memory. Tiles sum
 // one 128-wide group exactly up to FP32 accumulation, then each column's sum is
 // scaled by its FP32 scale and added to C. S: FP32 [K/128][N].
 // For each row block and group, the activation tiles stay in L1 while the columns
@@ -320,15 +327,94 @@ extern "C" int amx_gemm_q(int Mp, int N, int K, const uint16_t* A,
   const size_t aplane = (size_t)Mp * K;
   for (int n0 = 0; n0 < N; n0 += nc) {
     const int n1 = n0 + nc < N ? n0 + nc : N;
+    const uint16_t* chunk = B + (size_t)n0 * K;
+    // One group of the chunk: (n1 - n0) / 16 blocks of four 512-element tiles.
+    const size_t gsize = (size_t)(n1 - n0) * 128;
+    // Spread prefetches of the next chunk into L2 over this chunk's k steps, so the
+    // first pass over it does not wait on memory.
+    const int n2 = n1 + nc < N ? n1 + nc : N;
+    const char* pf = reinterpret_cast<const char*>(B + (size_t)n1 * K);
+    const char* end = pf + (size_t)(n2 - n1) * K * 2;
+    const long steps = (long)((Mp + 31) / 32) * (K / 32) * ((n1 - n0) / 32);
+    const int ahead = (int)(((long)(n2 - n1) * K * 2 / 64 + steps - 1) / steps);
     int m = 0;
     for (; m + 32 <= Mp; m += 32)
       for (int g = 0; g < K / 128; ++g)
         for (int n = n0; n < n1; n += 32)
-          qgroup<2>(K, N, n, m, g, A, aplane, B, S, bias, C);
+          qgroup<2>(K, N, n, m, g, A, aplane, chunk + g * gsize + (size_t)(n - n0) * 128,
+                    S, bias, C + (size_t)m * N + n, N, pf, end, ahead);
     if (m < Mp)
       for (int g = 0; g < K / 128; ++g)
         for (int n = n0; n < n1; n += 32)
-          qgroup<1>(K, N, n, m, g, A, aplane, B, S, bias, C);
+          qgroup<1>(K, N, n, m, g, A, aplane, chunk + g * gsize + (size_t)(n - n0) * 128,
+                    S, bias, C + (size_t)m * N + n, N, pf, end, ahead);
+  }
+  _tile_release();
+  return 1;
+}
+
+// The SwiGLU feed-forward's first product, written straight into the limbs of the
+// second: out = limbs of SiLU(gate) * up for the M valid rows, rotated in 128-wide
+// blocks if `rotate`, and zero for rows M to Mp, as amx_prep_ex mode 2 makes them.
+// B, S and bias hold the gate and up columns interleaved in 16-column blocks (gate
+// block i at columns 32i, up block i at 32i + 16), so N is twice the SwiGLU width
+// W and out holds three planes of Mp x W. Each 32-row block of an nc-wide chunk
+// sums its groups in a local buffer instead of in an Mp x N output.
+extern "C" int amx_gemm_q_swiglu(int M, int Mp, int N, int K, const uint16_t* A,
+                                 const uint16_t* B, const float* S, const float* bias,
+                                 int rotate, uint16_t* out, int nc) {
+  if (Mp % 16 || Mp < M || N % 256 || K % 128 || nc % 256 || nc < 256) return 0;
+  configure();
+  const int W = N / 2;
+  const size_t aplane = (size_t)Mp * K, oplane = (size_t)Mp * W;
+  static thread_local float* acc = nullptr;
+  static thread_local int acc_cols = 0;
+  if (acc_cols < nc) {
+    free(acc);
+    acc = static_cast<float*>(aligned_alloc(64, (size_t)32 * nc * sizeof(float)));
+    acc_cols = acc ? nc : 0;
+    if (!acc) return 0;
+  }
+  for (int n0 = 0; n0 < N; n0 += nc) {
+    const int n1 = n0 + nc < N ? n0 + nc : N;
+    const uint16_t* chunk = B + (size_t)n0 * K;
+    const size_t gsize = (size_t)(n1 - n0) * 128;
+    const int n2 = n1 + nc < N ? n1 + nc : N;
+    const char* pf = reinterpret_cast<const char*>(B + (size_t)n1 * K);
+    const char* end = pf + (size_t)(n2 - n1) * K * 2;
+    const long steps = (long)((Mp + 31) / 32) * (K / 32) * ((n1 - n0) / 32);
+    const int ahead = (int)(((long)(n2 - n1) * K * 2 / 64 + steps - 1) / steps);
+    for (int m = 0; m < Mp; m += 32) {
+      const int rows = Mp - m < 32 ? 16 : 32;
+      for (int g = 0; g < K / 128; ++g)
+        for (int n = n0; n < n1; n += 32) {
+          const uint16_t* tiles = chunk + g * gsize + (size_t)(n - n0) * 128;
+          if (rows == 32)
+            qgroup<2>(K, N, n, m, g, A, aplane, tiles, S, bias, acc + (n - n0), nc, pf,
+                      end, ahead);
+          else
+            qgroup<1>(K, N, n, m, g, A, aplane, tiles, S, bias, acc + (n - n0), nc, pf,
+                      end, ahead);
+        }
+      for (int r = 0; r < rows; ++r) {
+        const int row = m + r;
+        const float* a = acc + (size_t)r * nc;
+        uint16_t* o = out + (size_t)(row / 16) * 16 * W + (size_t)(row % 16) * 32;
+        // 128 SwiGLU columns come from 8 interleaved column pairs.
+        for (int p0 = 0; p0 < (n1 - n0) / 32; p0 += 8) {
+          __m512 v[8];
+          for (int j = 0; j < 8; ++j)
+            v[j] = row < M ? _mm512_mul_ps(skim::silu_ps(_mm512_load_ps(a + 32 * (p0 + j))),
+                                           _mm512_load_ps(a + 32 * (p0 + j) + 16))
+                           : _mm512_setzero_ps();
+          if (rotate && row < M) skim::rotate128(v);
+          for (int j = 0; j < 8; ++j) {
+            const int kk = (n0 / 32 + p0 + j) * 16;
+            limbs_out(v[j], 3, oplane, o + (size_t)(kk / 32) * 512 + (kk % 32));
+          }
+        }
+      }
+    }
   }
   _tile_release();
   return 1;
