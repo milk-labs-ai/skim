@@ -61,7 +61,7 @@ See [model architecture and calibration](docs/model.md) for details, or the [Tra
 
 ## Performance
 
-Milk Labs measured **5.0788% mean word error rate** across seven public English short-form splits and **1,116.82× pooled real-time throughput** with a batched H200 evaluator. We used these public splits during development. The timing excludes word alignment. These measurements describe that evaluator, and browser or single-file performance will differ. See [split scores and reproduction instructions](docs/evaluation.md).
+Milk Labs measured **5.0788% mean word error rate** across seven public English short-form splits and **1,116.82× pooled real-time throughput** with a batched H200 evaluator. We used these public splits during development. The timing excludes word alignment. These measurements describe that evaluator, and browser or single-file performance will differ. The 0.5.3 loop recovery brought the seven-split mean to 5.0556%. The transcript clean-up on the main branch, which is not yet in a release, lowers it to 5.0364%. See [split scores and reproduction instructions](docs/evaluation.md).
 
 ## CPU-only installation on Linux
 
