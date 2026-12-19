@@ -1,5 +1,7 @@
 """Reference-free P9 decoding. Each alternative starts from the same greedy Nano."""
 
+import re
+
 import torch
 
 from . import runtime as rt
@@ -99,8 +101,36 @@ def select_chunk(processor, greedy, beam):
     )
 
 
+LOOP_REPEATS = 10
+
+
+def finalize(text):
+    """Drop ellipses and cut runaway loops of a one- to three-word phrase repeated 10+ times to one copy."""
+    words = re.sub(r"\s*(\.\.\.|\u2026)\s*", " ", text).split()
+    keys = [re.sub(r"[^\w']", "", w.lower()) for w in words]
+    out, i = [], 0
+    while i < len(words):
+        for n in (1, 2, 3):
+            k = 1
+            while i + (k + 1) * n <= len(words) and keys[i + k * n : i + (k + 1) * n] == keys[i : i + n]:
+                k += 1
+            if k >= LOOP_REPEATS and all(keys[i : i + n]):
+                out += words[i : i + n]
+                i += k * n
+                break
+        else:
+            out.append(words[i])
+            i += 1
+    return rt.clean_text(" ".join(out))
+
+
 def select(processor, first, second):
     """Choose per chunk without discarding unaffected parts of long recordings."""
+    text, source = _select(processor, first, second)
+    return finalize(text), source
+
+
+def _select(processor, first, second):
     if second is None:
         if needs_beam(first):
             raise ValueError("Missing beam results")

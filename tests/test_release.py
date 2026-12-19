@@ -21,6 +21,13 @@ class ReleaseTests(unittest.TestCase):
                 self.assertEqual(policy.route(text, logp), retry)
         self.assertEqual(policy.BEAMS, 4)
 
+    def test_finalize(self):
+        self.assertEqual(policy.finalize("Well... I think\u2026 so"), "Well I think so")
+        self.assertEqual(policy.finalize("no " * 9 + "way"), ("no " * 9 + "way").strip())
+        self.assertEqual(policy.finalize("So " + "TH, " * 12 + "right"), "So TH, right")
+        self.assertEqual(policy.finalize("a b " * 10 + "c"), "a b c")
+        self.assertEqual(policy.finalize("plain text"), "plain text")
+
     def test_packed_metadata(self):
         root = Path(__file__).resolve().parents[1]
         cfg = json.loads((root / "config.json").read_text())
