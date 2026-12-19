@@ -12,7 +12,7 @@ venv/bin/pip install -q transformers==5.27.0 "numpy>=2.0,<3" soundfile==0.14.0 s
 [ -d skim ] || git clone -q https://github.com/milk-labs-ai/skim.git skim
 venv/bin/pip install -q --no-deps -e skim
 venv/bin/hf download milk-labs/skim-0.5_cohere-transcribe-2.0-nano --revision 6f242d9195f7e14e3279a11253cd0f0768a38a0b \
-  --include '02_r2a_w4/**' 'model.safetensors' --local-dir $W/model
+  --include '02_r2a_w4/**' --include 'model.safetensors' --local-dir $W/model
 cd $W/skim/benchmarks/skim-054 && $W/venv/bin/python -c "from unique import queue; queue()"
 mkdir -p $W/skim/benchmarks/t4-fast/ls && cd $W/skim/benchmarks/t4-fast/ls
 ln -sf ../../skim-054/test-clean.parquet test-clean.parquet

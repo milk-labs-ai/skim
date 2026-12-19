@@ -39,8 +39,9 @@ for i in range(len(ids)):
         xs.append(x); keep.append(i)
 print("CLIPS", len(keep), "of", len(ids), "audio_s", sum(map(len, xs)) / 16000, flush=True)
 if impl == "old":
-    from milk_asr import SkimBatch
-    model = SkimBatch("t4", model_id=MODEL, local_files_only=True)
+    sys.path.insert(0, HERE)
+    from bench import load_old
+    model = load_old()
 else:
     model = __import__(impl).load(MODEL)
 model.transcribe(xs[:256], timestamps=ts)

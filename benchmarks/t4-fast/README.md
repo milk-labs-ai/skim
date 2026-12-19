@@ -83,6 +83,38 @@ alignment targets 60 ms; subsampler 50 ms; beam retries and their alignment 79 m
 Not tried: fusing SwiGLU into the gate/up GEMM epilogue (about 15 ms), overlapping decoding of early buckets with
 encoding of later ones.
 
+## On an L4
+
+Same benchmark and harness on a Hugging Face `l4x1` sandbox (NVIDIA L4, 72 W, sm_89), 2026-12-19. 0.5.4 is
+`SkimBatch("t4")` unchanged; `bench.load_old()` only bypasses its T4 check so it can be constructed on the L4.
+
+| Version | Timestamped | Text only | Edits / 3,800 words |
+|---|---|---|---|
+| 0.5.4 (`SkimBatch("t4")`) | 685x | 827x | 68 |
+| FP16 rewrite (`skimfast`) | 1,815x | 2,166x | 68 |
+| `skim8` with the T4 kernels (`SKIM_SM=75`, PTX JIT, T4 tile choices) | 2,623x | 2,891x | 68 |
+| `skim8` built for sm_89 with L4 tile choices (default on the L4) | **2,784x** | **3,084x** | **68** |
+
+The speedup over 0.5.4 is 4.1x on the L4 (3.9x on the T4). Both `skim8` builds give the same outputs (same hashes);
+the sm_89 build is 6% faster.
+
+Full LibriSpeech, same protocol as above, on the L4:
+
+| Version | test-clean edits (WER) | test-other edits (WER) | Total |
+|---|---|---|---|
+| 0.5.4 | 583 (1.857%) | 1,336 (3.697%) | 1,919 |
+| `skim8` | 591 (1.883%) | 1,332 (3.685%) | 1,923 |
+
+0.5.4 gives the same totals as on the T4. `skim8` is better on 30 utterances and worse on 35 (sign test p = 0.62).
+
+What changed for sm_80 and newer (A100, A10G, L4, ...): `i8.py` builds the CUDA kernels for the GPU in use
+(`cu/*.sm_XX.so`), and on sm_80+ `cu/i8gemm.cu` is compiled with `-DSKIM_SM80`: the CUTLASS GEMMs use the Sm80
+multistage (cp.async) mainloop with `mma.m16n8k32`, 3-4 stages, and configs 5-11 add more tile shapes.
+`ebench.py` records the encoder GEMM shapes of one pass and times every config on them; on the L4 the best mix
+(`i8.CFG`) takes 118 ms per pass, 90-137 TOPS (the T4 needed about 300 ms). `gbench.py` did the same for the
+decoder shapes (`dec8.pick80`). Per phase on the L4 (`phase2.py skim8`, 528 ms with syncs): encoder 210 ms, greedy
+95 ms, cross-attention setup 46 ms, retry alignment 41 ms, frontend 39 ms, alignment targets 37 ms, subsampler 25 ms.
+
 ## Running it
 
 On a fresh `t4-small` sandbox: `sh setup.sh` (Python env, Skim, pinned model files, data) and `sh setup_cuda.sh`
@@ -94,7 +126,10 @@ python bench.py old 3          # 0.5.4 reference; the first run also writes ref_
 python bench.py skim8 6        # speed, edits, and differences from 0.5.4
 python phase2.py skim8         # per-phase times
 python wer.py skim8 test-clean ts
+python ebench.py               # encoder GEMM tile configs on this GPU (sm_80+: configs 0-11)
 ```
+
+On other GPUs use the same steps on the matching sandbox flavor (`l4x1` for the numbers above).
 
 `gbench.py`, `xbench.py` and `subtest.py` time the decoder GEMM shapes, the cross-attention kernel and the
 subsampler variants.

@@ -32,6 +32,18 @@ def load_data():
     d = queue(); os.chdir(cwd)
     return d
 
+def load_old():
+    """0.5.4 SkimBatch("t4") as shipped. On a GPU other than a T4 (L4, A10G, ...) its sm_75 check is bypassed for
+    construction only, so the unmodified 0.5.4 T4 pipeline is measured as the baseline on that GPU."""
+    from milk_asr import SkimBatch
+    cap = torch.cuda.get_device_capability
+    if cap() != (7, 5):
+        torch.cuda.get_device_capability = lambda *a: (7, 5)
+    try:
+        return SkimBatch("t4", model_id=MODEL, local_files_only=True)
+    finally:
+        torch.cuda.get_device_capability = cap
+
 def compare(rows, ref):
     tdiff = sum(a[0] != b[0] for a, b in zip(rows, ref))
     rdiff = sum(a[1] != b[1] for a, b in zip(rows, ref))
@@ -55,8 +67,7 @@ def main():
     sec = sum(map(len, xs)) / 16000
     t0 = time.perf_counter()
     if impl == "old":
-        from milk_asr import SkimBatch
-        model = SkimBatch("t4", model_id=MODEL, local_files_only=True)
+        model = load_old()
     else:
         mod = __import__(impl)
         model = mod.load(MODEL)
