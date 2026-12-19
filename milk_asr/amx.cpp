@@ -3,6 +3,7 @@
 // release's weights, which split exactly. Each product is exact in FP32 and tiles
 // accumulate in FP32, so the result tracks an FP32 matrix product.
 #include <immintrin.h>
+#include <math.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -414,6 +415,150 @@ extern "C" int amx_gemm_q_swiglu(int M, int Mp, int N, int K, const uint16_t* A,
           }
         }
       }
+    }
+  }
+  _tile_release();
+  return 1;
+}
+
+// Decoder products for up to 8 rows on AMX 8-bit tiles, from the 4-bit weights as
+// q4_vnni packs them (q4.cpp): y = x * W^T + bias with W = (q - 8) * scale.
+//
+// Each row is a 30-bit fixed-point integer X = round(x * 2^F) in four balanced signed
+// digits (see q4_vnni). Tile rows are (row, digit) pairs, so four rows fill a tile
+// and one 8-bit tile product covers 64 inputs of 16 outputs for all four digits.
+// The release nibbles are the unsigned tile operand: each 64-byte packed vector
+// splits into two B tile rows. Group sums are exact in 32-bit integers, then
+// combined and scaled in FP32 as in q4_vnni, which gives the same results.
+namespace {
+
+struct Rows8 {
+  int8_t* d = nullptr;     // [Mp][4][K], Mp = 4 * ceil(M / 4) rows; padding is zero
+  int32_t* sum = nullptr;  // [M][4][K/128]
+  float unit[8];
+  size_t cap = 0;
+};
+
+int digits8(int M, int K, const float* x, long ldx, Rows8& t) {
+  const int G = K / 128, Mp = (M + 3) / 4 * 4;
+  const size_t need = (size_t)Mp * 4 * K;
+  if (t.cap < need) {
+    free(t.d);
+    free(t.sum);
+    t.d = static_cast<int8_t*>(aligned_alloc(64, (need + 63) / 64 * 64));
+    t.sum = static_cast<int32_t*>(aligned_alloc(64, ((size_t)Mp * 4 * G * 4 + 63) / 64 * 64));
+    t.cap = t.d && t.sum ? need : 0;
+    if (!t.cap) return 0;
+  }
+  memset(t.d + (size_t)M * 4 * K, 0, (size_t)(Mp - M) * 4 * K);
+  for (int m = 0; m < M; ++m) {
+    const float* r = x + m * ldx;
+    __m512 big = _mm512_setzero_ps();
+    for (int k = 0; k < K; k += 16) big = _mm512_max_ps(big, _mm512_abs_ps(_mm512_loadu_ps(r + k)));
+    const float top = _mm512_reduce_max_ps(big);
+    if (!(top <= 3.4e38f)) return 0;
+    const int F = top > 0 ? 29 - ilogbf(top) : 0;
+    t.unit[m] = ldexpf(1.0f, -F);
+    const __m512 f = _mm512_set1_ps((float)F);
+    const __m512i half = _mm512_set1_epi32(128), byte = _mm512_set1_epi32(255);
+    for (int g = 0; g < G; ++g) {
+      __m512i s[4] = {_mm512_setzero_si512(), _mm512_setzero_si512(), _mm512_setzero_si512(),
+                      _mm512_setzero_si512()};
+      for (int k = g * 128; k < g * 128 + 128; k += 16) {
+        __m512i X = _mm512_cvt_roundps_epi32(_mm512_scalef_ps(_mm512_loadu_ps(r + k), f),
+                                             _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+        for (int l = 0; l < 4; ++l) {
+          const __m512i d = _mm512_sub_epi32(_mm512_and_si512(_mm512_add_epi32(X, half), byte), half);
+          X = _mm512_srai_epi32(_mm512_sub_epi32(X, d), 8);
+          s[l] = _mm512_add_epi32(s[l], d);
+          _mm_storeu_si128(reinterpret_cast<__m128i*>(t.d + ((size_t)m * 4 + l) * K + k),
+                           _mm512_cvtepi32_epi8(d));
+        }
+      }
+      for (int l = 0; l < 4; ++l) t.sum[((size_t)m * 4 + l) * G + g] = _mm512_reduce_add_epi32(s[l]);
+    }
+  }
+  return 1;
+}
+
+}  // namespace
+
+extern "C" int q4_amx8(int M, int N, int K, const float* x, long ldx, int rotate,
+                       const uint8_t* qw, const float* sc, const float* bias, float* y) {
+  if (M < 1 || M > 8 || N < 16 || N % 16 || K < 128 || K % 128 || ldx < K) return 0;
+  static thread_local Rows8 t;
+  static thread_local float* buf = nullptr;
+  static thread_local size_t cap = 0;
+  const float* rows = x;
+  long ld = ldx;
+  if (rotate) {
+    const size_t need = (size_t)M * K;
+    if (cap < need) {
+      free(buf);
+      buf = static_cast<float*>(aligned_alloc(64, (need * sizeof(float) + 63) / 64 * 64));
+      cap = buf ? need : 0;
+      if (!buf) return 0;
+    }
+    for (int m = 0; m < M; ++m)
+      for (int b = 0; b < K; b += 128) {
+        __m512 v[8];
+        for (int j = 0; j < 8; ++j) v[j] = _mm512_loadu_ps(x + (size_t)m * ldx + b + 16 * j);
+        skim::rotate128(v);
+        for (int j = 0; j < 8; ++j) _mm512_storeu_ps(buf + (size_t)m * K + b + 16 * j, v[j]);
+      }
+    rows = buf;
+    ld = K;
+  }
+  if (!digits8(M, K, rows, ld, t)) return 0;
+  configure();
+  const int G = K / 128, halves = (M + 3) / 4;
+  const __m512i low = _mm512_set1_epi8(15);
+  alignas(64) uint8_t bt[32][64];
+  alignas(64) int32_t c[16][16];
+  for (int nb = 0; nb < N / 16; ++nb) {
+    __m512 acc[8];
+    for (int m = 0; m < M; ++m) acc[m] = _mm512_setzero_ps();
+    const uint8_t* w = qw + (size_t)nb * G * 1024;
+    const float* s = sc + (size_t)nb * G * 16;
+    for (int g = 0; g < G; ++g) {
+      const uint8_t* wg = w + g * 1024;
+      for (int j = 0; j < 16; ++j) {
+        _mm_prefetch(reinterpret_cast<const char*>(wg + 4096 + 64 * j), _MM_HINT_T0);
+        const __m512i v = _mm512_loadu_si512(wg + 64 * j);
+        _mm512_store_si512(bt[2 * j], _mm512_and_si512(v, low));
+        _mm512_store_si512(bt[2 * j + 1], _mm512_and_si512(_mm512_srli_epi16(v, 4), low));
+      }
+      _tile_loadd(6, bt[0], 64);
+      _tile_loadd(7, bt[16], 64);
+      const __m512 sv = _mm512_loadu_ps(s + g * 16);
+      for (int h = 0; h < halves; ++h) {
+        const int8_t* a = t.d + (size_t)h * 16 * K + g * 128;
+        _tile_zero(0);
+        _tile_loadd(4, a, K);
+        _tile_loadd(5, a + 64, K);
+        _tile_dpbsud(0, 4, 6);
+        _tile_dpbsud(0, 5, 7);
+        _tile_stored(0, c, 64);
+        const int m1 = M - 4 * h < 4 ? M - 4 * h : 4;
+        for (int i = 0; i < m1; ++i) {
+          const int m = 4 * h + i;
+          const int32_t* sm = t.sum + (size_t)m * 4 * G + g;
+          __m512i T[4];
+          for (int l = 0; l < 4; ++l)
+            T[l] = _mm512_sub_epi32(_mm512_load_si512(c[4 * i + l]),
+                                    _mm512_set1_epi32(8 * sm[(size_t)l * G]));
+          const __m512i hi = _mm512_add_epi32(_mm512_slli_epi32(T[3], 8), T[2]);
+          const __m512i lo = _mm512_add_epi32(_mm512_slli_epi32(T[1], 8), T[0]);
+          const __m512 v = _mm512_fmadd_ps(_mm512_cvtepi32_ps(hi), _mm512_set1_ps(65536.0f),
+                                           _mm512_cvtepi32_ps(lo));
+          acc[m] = _mm512_fmadd_ps(v, _mm512_mul_ps(sv, _mm512_set1_ps(t.unit[m])), acc[m]);
+        }
+      }
+    }
+    for (int m = 0; m < M; ++m) {
+      __m512 v = acc[m];
+      if (bias) v = _mm512_add_ps(v, _mm512_loadu_ps(bias + nb * 16));
+      _mm512_storeu_ps(y + (size_t)m * N + nb * 16, v);
     }
   }
   _tile_release();

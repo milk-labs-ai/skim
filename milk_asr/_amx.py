@@ -51,6 +51,7 @@ def kernel():
                     "-mavx512bf16",
                     "-mamx-tile",
                     "-mamx-bf16",
+                    "-mamx-int8",
                     "-ffp-contract=off",
                     "-fPIC",
                     "-shared",
@@ -87,9 +88,21 @@ def kernel():
     lib.sub_front.restype = lib.sub_depthwise.restype = lib.sub_mask_silu.restype = ct.c_int
     lib.block_conv.argtypes = [ct.c_int] * 4 + [ct.c_void_p] * 8
     lib.block_conv.restype = ct.c_int
+    lib.q4_amx8.argtypes = [ct.c_int] * 3 + [ct.c_void_p, ct.c_long, ct.c_int] + [ct.c_void_p] * 4
+    lib.q4_amx8.restype = ct.c_int
     if not lib.amx_init():
         return None
     return lib
+
+
+@lru_cache(maxsize=1)
+def int8():
+    """The compiled kernels if this CPU also has 8-bit tile products, else None."""
+    try:
+        flags = set(Path("/proc/cpuinfo").read_text().split())
+    except OSError:
+        return None
+    return kernel() if "amx_int8" in flags else None
 
 
 def enable():

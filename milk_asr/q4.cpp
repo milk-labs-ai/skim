@@ -215,3 +215,171 @@ extern "C" int attn_decode(int B, int H, int Hkv, int T, int D, const float* q,
     }
   return 1;
 }
+
+// Decoder products on 8-bit dot products (AVX-512 VNNI) for up to 8 rows.
+//
+// Each input row x is a 30-bit fixed-point integer X = round(x * 2^F), with F set by
+// the row's largest magnitude, held as four balanced signed digits d_l in [-128, 127]
+// with X = sum_l 256^l d_l. The weights are the release's unsigned nibbles q, so
+// sum_k X_k (q_k - 8) over a 128-input group is
+//   sum_l 256^l (sum_k d_lk q_k - 8 sum_k d_lk),
+// each inner sum exact in 32-bit integers. The four sums are combined in FP32, scaled
+// by the group's scale and 2^-F, and added up over groups in FP32. Rounding X costs at
+// most 2^-31 of the row's largest magnitude per input.
+//
+// Packed weights, per 16 outputs and group: 16 vectors of 64 bytes. Byte 4i + c of
+// vector j holds input 8j + c of output i in its low nibble and input 8j + 4 + c in
+// its high nibble. Scales: FP32 [N/16][K/128][16].
+#define SKIM_VNNI __attribute__((target("avx512f,avx512bw,avx512vnni")))
+
+namespace {
+
+struct Digits {
+  // [K/8][M][4][8]: the eight digits of one row and digit level for inputs 8j to
+  // 8j + 7, all rows and levels of one j side by side.
+  int8_t* d = nullptr;
+  int32_t* sum = nullptr;  // [M][4][K/128]
+  float* unit = nullptr;   // [M]: 2^-F
+  size_t cap = 0;
+};
+
+// Digits of M rows of width K. Returns 0 for a row that is not finite.
+SKIM_VNNI int digits(int M, int K, const float* x, long ldx, Digits& t) {
+  const int G = K / 128;
+  const size_t need = (size_t)M * 4 * K;
+  if (t.cap < need) {
+    free(t.d);
+    free(t.sum);
+    free(t.unit);
+    t.d = static_cast<int8_t*>(aligned_alloc(64, ((need + 63) / 64) * 64));
+    t.sum = static_cast<int32_t*>(aligned_alloc(64, ((size_t)M * 4 * G * 4 + 63) / 64 * 64 + 64 * 8));
+    t.unit = static_cast<float*>(aligned_alloc(64, 64));
+    t.cap = t.d && t.sum && t.unit ? need : 0;
+    if (!t.cap) return 0;
+  }
+  for (int m = 0; m < M; ++m) {
+    const float* r = x + m * ldx;
+    __m512 big = _mm512_setzero_ps();
+    for (int k = 0; k < K; k += 16) big = _mm512_max_ps(big, _mm512_abs_ps(_mm512_loadu_ps(r + k)));
+    const float top = _mm512_reduce_max_ps(big);
+    if (!(top <= 3.4e38f)) return 0;
+    // F = 29 - floor(log2(top)) keeps |X| below 2^30.
+    const int F = top > 0 ? 29 - ilogbf(top) : 0;
+    t.unit[m] = ldexpf(1.0f, -F);
+    const __m512 f = _mm512_set1_ps((float)F);
+    const __m512i half = _mm512_set1_epi32(128), byte = _mm512_set1_epi32(255);
+    for (int g = 0; g < G; ++g) {
+      __m512i s[4] = {_mm512_setzero_si512(), _mm512_setzero_si512(), _mm512_setzero_si512(),
+                      _mm512_setzero_si512()};
+      for (int k = g * 128; k < g * 128 + 128; k += 16) {
+        __m512i X = _mm512_cvt_roundps_epi32(_mm512_scalef_ps(_mm512_loadu_ps(r + k), f),
+                                             _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+        for (int l = 0; l < 4; ++l) {
+          const __m512i d = _mm512_sub_epi32(_mm512_and_si512(_mm512_add_epi32(X, half), byte), half);
+          X = _mm512_srai_epi32(_mm512_sub_epi32(X, d), 8);
+          s[l] = _mm512_add_epi32(s[l], d);
+          const __m128i b = _mm512_cvtepi32_epi8(d);
+          int8_t* at = t.d + (((size_t)(k / 8) * M + m) * 4 + l) * 8;
+          _mm_storel_epi64(reinterpret_cast<__m128i*>(at), b);
+          _mm_storel_epi64(reinterpret_cast<__m128i*>(at + (size_t)M * 32),
+                           _mm_unpackhi_epi64(b, b));
+        }
+      }
+      for (int l = 0; l < 4; ++l) t.sum[((size_t)m * 4 + l) * G + g] = _mm512_reduce_add_epi32(s[l]);
+    }
+  }
+  return 1;
+}
+
+// Rows r0 to r0 + R of one 16-output block and group, added to acc.
+template <int R>
+SKIM_VNNI inline void vnni_group(int M, int G, int g, int r0, const uint8_t* w,
+                                 const Digits& t, const float* s, __m512* acc) {
+  const __m512i low = _mm512_set1_epi8(15);
+  __m512i a[R][4];
+  for (int r = 0; r < R; ++r)
+    for (int l = 0; l < 4; ++l)
+      a[r][l] = _mm512_set1_epi32(-8 * t.sum[((size_t)(r0 + r) * 4 + l) * G + g]);
+  const int8_t* d0 = t.d + ((size_t)g * 16 * M + r0) * 32;
+#pragma GCC unroll 16
+  for (int j = 0; j < 16; ++j) {
+    const __m512i v = _mm512_loadu_si512(w + 64 * j);
+    const __m512i w0 = _mm512_and_si512(v, low);
+    const __m512i w1 = _mm512_and_si512(_mm512_srli_epi16(v, 4), low);
+    const int8_t* dj = d0 + (size_t)j * M * 32;
+    for (int r = 0; r < R; ++r)
+      for (int l = 0; l < 4; ++l) {
+        const int8_t* d = dj + (r * 4 + l) * 8;
+        a[r][l] = _mm512_dpbusd_epi32(a[r][l], w0, _mm512_broadcastd_epi32(_mm_loadu_si32(d)));
+        a[r][l] = _mm512_dpbusd_epi32(a[r][l], w1, _mm512_broadcastd_epi32(_mm_loadu_si32(d + 4)));
+      }
+  }
+  const __m512 sv = _mm512_loadu_ps(s);
+  for (int r = 0; r < R; ++r) {
+    // Exact in 32 bits: 256 d3 + d2 and 256 d1 + d0 sums.
+    const __m512i hi = _mm512_add_epi32(_mm512_slli_epi32(a[r][3], 8), a[r][2]);
+    const __m512i lo = _mm512_add_epi32(_mm512_slli_epi32(a[r][1], 8), a[r][0]);
+    const __m512 v = _mm512_fmadd_ps(_mm512_cvtepi32_ps(hi), _mm512_set1_ps(65536.0f),
+                                     _mm512_cvtepi32_ps(lo));
+    acc[r] = _mm512_fmadd_ps(v, _mm512_mul_ps(sv, _mm512_set1_ps(t.unit[r0 + r])), acc[r]);
+  }
+}
+
+template <int R>
+SKIM_VNNI void vnni_rows(int M, int N, int K, int r0, const uint8_t* qw, const float* sc,
+                         const Digits& t, const float* bias, float* y) {
+  const int G = K / 128;
+  for (int nb = 0; nb < N / 16; ++nb) {
+    __m512 acc[R];
+    for (int r = 0; r < R; ++r) acc[r] = _mm512_setzero_ps();
+    const uint8_t* w = qw + (size_t)nb * G * 1024;
+    const float* s = sc + (size_t)nb * G * 16;
+    for (int g = 0; g < G; ++g) {
+      for (int p = 0; p < 1024; p += 64)
+        _mm_prefetch(reinterpret_cast<const char*>(w + g * 1024 + kAhead + p), _MM_HINT_T0);
+      vnni_group<R>(M, G, g, r0, w + g * 1024, t, s + g * 16, acc);
+    }
+    for (int r = 0; r < R; ++r) {
+      __m512 v = acc[r];
+      if (bias) v = _mm512_add_ps(v, _mm512_loadu_ps(bias + nb * 16));
+      _mm512_storeu_ps(y + (size_t)(r0 + r) * N + nb * 16, v);
+    }
+  }
+}
+
+typedef void (*VnniFn)(int, int, int, int, const uint8_t*, const float*, const Digits&,
+                       const float*, float*);
+const VnniFn vnni_table[5] = {nullptr, vnni_rows<1>, vnni_rows<2>, vnni_rows<3>, vnni_rows<4>};
+
+}  // namespace
+
+// y[M,N] = x * W^T + bias for M <= 8 rows of x (row stride ldx), rotated first in
+// 128-wide blocks if `rotate`. N % 16 == 0. Returns 0 if a row is not finite, and
+// the caller then uses q4_linear.
+extern "C" SKIM_VNNI int q4_vnni(int M, int N, int K, const float* x, long ldx, int rotate,
+                       const uint8_t* qw, const float* sc, const float* bias, float* y) {
+  if (M < 1 || M > 8 || N < 16 || N % 16 || K < 128 || K % 128 || ldx < K) return 0;
+  static thread_local Digits t;
+  static thread_local float* buf = nullptr;
+  static thread_local size_t cap = 0;
+  const float* rows = x;
+  long ld = ldx;
+  if (rotate) {
+    const size_t need = (size_t)M * K;
+    if (cap < need) {
+      free(buf);
+      buf = static_cast<float*>(aligned_alloc(64, ((need * sizeof(float) + 63) / 64) * 64));
+      cap = buf ? need : 0;
+      if (!buf) return 0;
+    }
+    for (int m = 0; m < M; ++m) hadamard(1, K, x + (size_t)m * ldx, buf + (size_t)m * K);
+    rows = buf;
+    ld = K;
+  }
+  if (!digits(M, K, rows, ld, t)) return 0;
+  for (int r0 = 0; r0 < M; r0 += 4) {
+    const int R = M - r0 < 4 ? M - r0 : 4;
+    vnni_table[R](M, N, K, r0, qw, sc, t, bias, y);
+  }
+  return 1;
+}

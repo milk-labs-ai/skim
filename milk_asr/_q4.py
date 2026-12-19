@@ -63,7 +63,21 @@ def kernel():
         + [ct.c_void_p, ct.c_long, ct.c_long, ct.c_float, ct.c_void_p]
     )
     lib.attn_decode.restype = ct.c_int
+    lib.q4_vnni.argtypes = (
+        [ct.c_int] * 3 + [ct.c_void_p, ct.c_long, ct.c_int] + [ct.c_void_p] * 4
+    )
+    lib.q4_vnni.restype = ct.c_int
     return lib
+
+
+@lru_cache(maxsize=1)
+def vnni():
+    """Whether q4_vnni can run: AVX-512 with byte operations and 8-bit dot products."""
+    try:
+        flags = set(Path("/proc/cpuinfo").read_text().split())
+    except OSError:
+        return False
+    return kernel() is not None and {"avx512bw", "avx512_vnni"} <= flags
 
 
 def attention(module, query, key, value, attention_mask, dropout=0.0, scaling=None, **kwargs):
@@ -131,6 +145,15 @@ def pack(qweight, n, k):
     return (q[:, :, 0] | (q[:, :, 1] << 4)).contiguous()
 
 
+def pack_vnni(packed, scales):
+    """Weights and scales for q4_vnni from `pack` output: per 16 outputs and group,
+    vector j byte 4i + c holds inputs 8j + c (low nibble) and 8j + 4 + c of output i."""
+    n, groups, _ = packed.shape
+    q = torch.stack([packed & 15, packed >> 4], 2).view(n // 16, 16, groups, 16, 2, 4)
+    weights = (q[..., 0, :] | (q[..., 1, :] << 4)).permute(0, 2, 3, 1, 4).contiguous()
+    return weights, scales.float().view(n // 16, 16, groups).transpose(1, 2).contiguous()
+
+
 class Q4Linear(torch.nn.Module):
     def __init__(self, qweight, scales, dense, bias, hadamard, wide=None, packed=None):
         super().__init__()
@@ -139,6 +162,15 @@ class Q4Linear(torch.nn.Module):
             packed = pack(qweight, self.out_features, self.in_features)
         self.packed = packed
         self.scales = scales.float().contiguous()
+        # 8-bit products where the CPU has them: AMX tiles for two or more rows, else
+        # VNNI. Both give the same results. `packed` stays for rows that are not
+        # finite, which they decline.
+        self.vnni, self.tiles = None, None
+        if vnni() and self.out_features % 16 == 0:
+            from . import _amx
+
+            self.vnni = pack_vnni(packed, self.scales)
+            self.tiles = _amx.int8()
         # More than ROWS rows: `wide` if given (exact weights on AMX), else `dense`.
         self.wide = wide
         self.dense = None if wide is not None else dense
@@ -157,6 +189,15 @@ class Q4Linear(torch.nn.Module):
             rows = rows.contiguous()
         m = rows.shape[0]
         y = torch.empty(m, self.out_features)
+        bias = self.bias.data_ptr() if self.bias is not None else None
+        if self.vnni is not None:
+            product = self.tiles.q4_amx8 if m > 1 and self.tiles is not None else self.lib.q4_vnni
+            if product(
+                m, self.out_features, self.in_features, rows.data_ptr(), rows.stride(0),
+                int(self.hadamard > 1), self.vnni[0].data_ptr(), self.vnni[1].data_ptr(),
+                bias, y.data_ptr(),
+            ):
+                return y.view(*shape, self.out_features)
         ok = self.lib.q4_linear(
             m, self.out_features, self.in_features, rows.data_ptr(), rows.stride(0),
             int(self.hadamard > 1), self.packed.data_ptr(), self.scales.data_ptr(),
