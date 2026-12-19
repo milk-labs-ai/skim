@@ -8,6 +8,8 @@ import torch
 CU = os.environ.get("SKIM_CU", os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "cu"))
 CUDA = os.environ.get("SKIM_CUDA", "/tmp/cuda")  # nvcc 12.8 + CUTLASS 3.9.2 (setup_cuda.sh)
 CC = torch.cuda.get_device_capability()
+if os.environ.get("SKIM_SM"):  # e.g. SKIM_SM=75: build the T4 kernels (PTX-JITed on newer GPUs), T4 tile choices
+    CC = divmod(int(os.environ["SKIM_SM"]), 10)
 SM = f"sm_{CC[0]}{CC[1]}"  # build for the GPU in use: sm_75 (T4), sm_86 (A10G), sm_89 (L4), sm_80 (A100)
 SM80 = CC >= (8, 0)  # multistage cp.async + mma.m16n8k32 GEMMs (cu/i8gemm.cu, -DSKIM_SM80)
 NVCC = [f"{CUDA}/bin/nvcc", "-O3", "-std=c++17", f"-arch={SM}", "--shared", "-Xcompiler", "-fPIC",
