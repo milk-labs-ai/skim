@@ -153,6 +153,8 @@ def fold(model, path=""):
         layer.weight = torch.nn.Parameter(effective, requires_grad=False)
         layer.bias = model.bias
         return layer.eval()
+    if path.startswith("model.decoder.") and _q4.RowNorm.usable(model):
+        return _q4.RowNorm(model).eval()
     if isinstance(model, runtime.PackedQuantTiedLMHead):
         wide = None
         if _amx.kernel() is not None:
@@ -218,8 +220,11 @@ def fold(model, path=""):
         and _q4.fusable([model.q_proj, model.k_proj, model.v_proj])
     ):
         layers = [model.q_proj, model.k_proj, model.v_proj]
-        shared = _amx.Shared(_q4.fuse(layers, wide))
-        result.q_proj, result.k_proj, result.v_proj = _amx.slices(shared, layers)
+        qkv = _q4.fuse(layers, wide)
+        if _q4.DecoderAttention.usable(model, qkv):
+            AttentionInterface.register(DECODE_ATTENTION, _q4.attention)
+            return _q4.DecoderAttention(model, qkv, result.o_proj).eval()
+        result.q_proj, result.k_proj, result.v_proj = _amx.slices(_amx.Shared(qkv), layers)
     if (
         kind in ("CohereAsrV2Attention", "CohereAsrV2CrossAttention")
         and path.startswith("model.decoder.")

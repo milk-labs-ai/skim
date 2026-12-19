@@ -7,6 +7,7 @@
 #include <stdint.h>
 #include <math.h>
 #include <stdlib.h>
+#include <string.h>
 
 #include "fwht.h"
 #include "vmath.h"
@@ -381,5 +382,80 @@ extern "C" SKIM_VNNI int q4_vnni(int M, int N, int K, const float* x, long ldx, 
     const int R = M - r0 < 4 ? M - r0 : 4;
     vnni_table[R](M, N, K, r0, qw, sc, t, bias, y);
   }
+  return 1;
+}
+
+// RMS norm over each of M rows of D values (rows ldx apart), as torch computes it:
+// the mean of squares is their sum divided by D, then out = w * (x * (1 / sqrt(mean +
+// eps))). out holds M contiguous rows.
+extern "C" int rms_rows(int M, int D, const float* x, long ldx, const float* w, float eps,
+                        float* out) {
+  if (M < 0 || D < 16 || D % 16 || ldx < D) return 0;
+  for (int m = 0; m < M; ++m) {
+    const float* r = x + (size_t)m * ldx;
+    float* o = out + (size_t)m * D;
+    __m512 sq = _mm512_setzero_ps();
+    for (int i = 0; i < D; i += 16) {
+      const __m512 v = _mm512_loadu_ps(r + i);
+      sq = _mm512_add_ps(sq, _mm512_mul_ps(v, v));
+    }
+    const float mean = _mm512_reduce_add_ps(sq) / (float)D;
+    const __m512 inv = _mm512_set1_ps(1.0f / sqrtf(mean + eps));
+    for (int i = 0; i < D; i += 16)
+      _mm512_storeu_ps(o + i, _mm512_mul_ps(_mm512_loadu_ps(w + i),
+                                            _mm512_mul_ps(_mm512_loadu_ps(r + i), inv)));
+  }
+  return 1;
+}
+
+// Attention heads from one product's rows: x holds B * T rows of ldx values, with H
+// query heads at column 0, then Hkv key heads, then Hkv value heads, D values each.
+// Each query and key head gets an RMS norm over its D values (weights qw, kw), then
+// the rotary embedding y = x * cos + rotate_half(x) * sin, with cos and sin rows of
+// D values for batch item b at b * cs + t * D (cs = 0 shares one table). Values are
+// copied. Outputs are q [B][H][T][D] and k, v [B][Hkv][T][D], the layout attention
+// reads. The norm follows torch: the mean of squares is their sum divided by D, then
+// x * (1 / sqrt(mean + eps)) * weight.
+extern "C" int attn_heads(int B, int T, int H, int Hkv, int D, const float* x, long ldx,
+                          const float* qw, const float* kw, float eps, const float* cos,
+                          const float* sin, long cs, float* q, float* k, float* v) {
+  if (D % 32 || D > 256 || T < 1 || H < 1 || Hkv < 1 || ldx < (long)(H + 2 * Hkv) * D)
+    return 0;
+  const int n = D / 16, half = n / 2;
+  const __m512i sign = _mm512_set1_epi32(INT32_MIN);
+  for (int b = 0; b < B; ++b)
+    for (int t = 0; t < T; ++t) {
+      const float* r = x + ((size_t)b * T + t) * ldx;
+      const float* c = cos + (size_t)b * cs + (size_t)t * D;
+      const float* s = sin + (size_t)b * cs + (size_t)t * D;
+      for (int h = 0; h < H + Hkv; ++h) {
+        const bool query = h < H;
+        const int head = query ? h : h - H, heads = query ? H : Hkv;
+        const float* src = r + (size_t)h * D;
+        const float* w = query ? qw : kw;
+        float* dst = (query ? q : k) + (((size_t)b * heads + head) * T + t) * D;
+        __m512 e[16];
+        __m512 sq = _mm512_setzero_ps();
+        for (int i = 0; i < n; ++i) {
+          e[i] = _mm512_loadu_ps(src + 16 * i);
+          sq = _mm512_add_ps(sq, _mm512_mul_ps(e[i], e[i]));
+        }
+        const float mean = _mm512_reduce_add_ps(sq) / (float)D;
+        const __m512 inv = _mm512_set1_ps(1.0f / sqrtf(mean + eps));
+        for (int i = 0; i < n; ++i)
+          e[i] = _mm512_mul_ps(_mm512_loadu_ps(w + 16 * i), _mm512_mul_ps(e[i], inv));
+        for (int i = 0; i < n; ++i) {
+          const __m512 rot =
+              i < half ? _mm512_castsi512_ps(_mm512_xor_si512(_mm512_castps_si512(e[i + half]), sign))
+                       : e[i - half];
+          _mm512_storeu_ps(dst + 16 * i,
+                           _mm512_add_ps(_mm512_mul_ps(e[i], _mm512_loadu_ps(c + 16 * i)),
+                                         _mm512_mul_ps(rot, _mm512_loadu_ps(s + 16 * i))));
+        }
+      }
+      for (int h = 0; h < Hkv; ++h)
+        memcpy(v + (((size_t)b * Hkv + h) * T + t) * D, r + (size_t)(H + Hkv + h) * D,
+               sizeof(float) * (size_t)D);
+    }
   return 1;
 }

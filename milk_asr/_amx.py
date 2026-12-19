@@ -94,11 +94,6 @@ def kernel():
     lib.amx_prep_taps.restype = ct.c_int
     lib.head_norm.argtypes = [ct.c_int] * 3 + [ct.c_void_p] * 4 + [ct.c_float, ct.c_int, ct.c_void_p]
     lib.head_norm.restype = ct.c_int
-    lib.qkv_heads.argtypes = (
-        [ct.c_int] * 4 + [ct.c_void_p, ct.c_long] + [ct.c_void_p] * 2 + [ct.c_float]
-        + [ct.c_void_p] * 5
-    )
-    lib.qkv_heads.restype = ct.c_int
     if not lib.amx_init():
         return None
     return lib
@@ -569,7 +564,7 @@ class EncoderAttention(torch.nn.Module):
         self.q_weight = original.q_norm.weight.detach().float().contiguous()
         self.k_weight = original.k_norm.weight.detach().float().contiguous()
         self.eps = float(original.q_norm.variance_epsilon)
-        self.lib = kernel()
+        self.lib = _q4.kernel()
 
     @staticmethod
     def usable(original, qkv):
@@ -605,9 +600,9 @@ class EncoderAttention(torch.nn.Module):
         if y.stride(1) != 1:
             y = y.contiguous()
         q, k, v = (torch.empty(b, h, t, d) for _ in range(3))
-        if not self.lib.qkv_heads(
-            b, t, h, d, y.data_ptr(), y.stride(0), self.q_weight.data_ptr(),
-            self.k_weight.data_ptr(), self.eps, cos.data_ptr(), sin.data_ptr(),
+        if not self.lib.attn_heads(
+            b, t, h, h, d, y.data_ptr(), y.stride(0), self.q_weight.data_ptr(),
+            self.k_weight.data_ptr(), self.eps, cos.data_ptr(), sin.data_ptr(), 0,
             q.data_ptr(), k.data_ptr(), v.data_ptr(),
         ):
             raise RuntimeError("Attention head kernel rejected its inputs")

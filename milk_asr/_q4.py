@@ -70,6 +70,13 @@ def kernel():
         [ct.c_int] * 3 + [ct.c_void_p, ct.c_long, ct.c_int] + [ct.c_void_p] * 4
     )
     lib.q4_vnni.restype = ct.c_int
+    lib.rms_rows.argtypes = [ct.c_int] * 2 + [ct.c_void_p, ct.c_long, ct.c_void_p, ct.c_float, ct.c_void_p]
+    lib.rms_rows.restype = ct.c_int
+    lib.attn_heads.argtypes = (
+        [ct.c_int] * 5 + [ct.c_void_p, ct.c_long] + [ct.c_void_p] * 2 + [ct.c_float]
+        + [ct.c_void_p] * 2 + [ct.c_long] + [ct.c_void_p] * 3
+    )
+    lib.attn_heads.restype = ct.c_int
     return lib
 
 
@@ -239,6 +246,134 @@ def fuse(layers, wide=None):
             [runtime._apply_block_hadamard(w, block) if block > 1 else w for w in weights]
         )
     return Q4Linear(None, scales, dense, bias, block, big, packed=packed).eval()
+
+
+class DecoderAttention(torch.nn.Module):
+    """Decoder self-attention on one 4-bit product for q, k and v.
+
+    One compiled pass applies the per-head RMS norms and the rotary embedding and
+    writes each head contiguously. The cache update and attention then run as in the
+    stock module, with `attention` for decoding steps.
+    """
+
+    def __init__(self, original, qkv, o_proj):
+        super().__init__()
+        config = original.config
+        self.qkv, self.o_proj = qkv, o_proj
+        self.layer_idx = original.layer_idx
+        self.heads, self.kv_heads = config.num_attention_heads, config.num_key_value_heads
+        self.head_dim = original.head_dim
+        self.num_key_value_groups = original.num_key_value_groups
+        self.scaling = original.scaling
+        self.is_causal = original.is_causal
+        self.sliding_window = original.sliding_window
+        self.q_weight = original.q_norm.weight.detach().float().contiguous()
+        self.k_weight = original.k_norm.weight.detach().float().contiguous()
+        self.eps = float(original.q_norm.variance_epsilon)
+        self.lib = kernel()
+
+    @staticmethod
+    def usable(original, qkv):
+        config = getattr(original, "config", None)
+        q_norm, k_norm = getattr(original, "q_norm", None), getattr(original, "k_norm", None)
+        heads = getattr(config, "num_attention_heads", None)
+        kv_heads = getattr(config, "num_key_value_heads", None)
+        d = getattr(original, "head_dim", None)
+        norm = lambda m: type(m).__name__.endswith("RMSNorm") and hasattr(m, "variance_epsilon")
+        return (
+            kernel() is not None
+            and isinstance(qkv, Q4Linear)
+            and getattr(config, "_attn_implementation", None) == "sdpa"
+            and isinstance(d, int)
+            and d % 32 == 0
+            and d <= 256
+            and isinstance(heads, int)
+            and isinstance(kv_heads, int)
+            and heads % kv_heads == 0
+            and qkv.out_features == (heads + 2 * kv_heads) * d
+            and norm(q_norm)
+            and norm(k_norm)
+            and q_norm.variance_epsilon == k_norm.variance_epsilon
+            and tuple(q_norm.weight.shape) == tuple(k_norm.weight.shape) == (d,)
+            and getattr(original, "sliding_window", None) is None
+            and not original.training
+        )
+
+    def forward(self, hidden_states, position_embeddings, attention_mask, cache=None, **kwargs):
+        cache = cache.self_attention_cache if cache is not None else None
+        b, t, _ = hidden_states.shape
+        h, hkv, d = self.heads, self.kv_heads, self.head_dim
+        cos, sin = position_embeddings
+        if (
+            cos.dim() != 3
+            or cos.shape != sin.shape
+            or cos.shape[0] not in (1, b)
+            or cos.shape[1:] != (t, d)
+        ):
+            raise RuntimeError("Unexpected rotary embedding shape")
+        cos = cos.float().contiguous()
+        sin = sin.float().contiguous()
+        y = self.qkv(hidden_states).reshape(b * t, -1)
+        if y.stride(1) != 1:
+            y = y.contiguous()
+        q = torch.empty(b, h, t, d)
+        k, v = torch.empty(b, hkv, t, d), torch.empty(b, hkv, t, d)
+        if not self.lib.attn_heads(
+            b, t, h, hkv, d, y.data_ptr(), y.stride(0), self.q_weight.data_ptr(),
+            self.k_weight.data_ptr(), self.eps, cos.data_ptr(), sin.data_ptr(),
+            t * d if cos.shape[0] > 1 else 0, q.data_ptr(), k.data_ptr(), v.data_ptr(),
+        ):
+            raise RuntimeError("Attention head kernel rejected its inputs")
+        if cache is not None:
+            k, v = cache.update(k, v, self.layer_idx, kwargs=kwargs)
+        out, _ = attention(
+            self, q, k, v, attention_mask, dropout=0.0, scaling=self.scaling,
+            sliding_window=self.sliding_window, **kwargs,
+        )
+        out = out.reshape(b, t, -1).contiguous()
+        return self.o_proj(out), None
+
+
+class RowNorm(torch.nn.Module):
+    """An RMS norm over the last dimension in one compiled call.
+
+    Decoding steps normalize a few rows at a time, where the stock module's eight
+    tensor operations cost more than the arithmetic.
+    """
+
+    def __init__(self, original):
+        super().__init__()
+        self.weight = original.weight.detach().float().contiguous()
+        self.eps = float(original.variance_epsilon)
+        self.lib = kernel()
+
+    @staticmethod
+    def usable(original):
+        weight = getattr(original, "weight", None)
+        return (
+            kernel() is not None
+            and type(original).__name__.endswith("RMSNorm")
+            and hasattr(original, "variance_epsilon")
+            and isinstance(weight, torch.Tensor)
+            and weight.dim() == 1
+            and weight.numel() % 16 == 0
+            and weight.dtype == torch.float32
+        )
+
+    def forward(self, hidden_states):
+        if hidden_states.dtype != torch.float32:
+            raise RuntimeError("RowNorm takes FP32 inputs")
+        d = self.weight.numel()
+        rows = hidden_states.reshape(-1, d)
+        if rows.stride(1) != 1:
+            rows = rows.contiguous()
+        out = torch.empty(hidden_states.shape)
+        if not self.lib.rms_rows(
+            rows.shape[0], d, rows.data_ptr(), rows.stride(0), self.weight.data_ptr(),
+            self.eps, out.data_ptr(),
+        ):
+            raise RuntimeError("RMS norm kernel rejected its inputs")
+        return out
 
 
 class FeedForward(torch.nn.Module):
