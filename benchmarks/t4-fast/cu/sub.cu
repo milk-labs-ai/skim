@@ -5,8 +5,8 @@
 // over channels (CPT channels per lane, so every broadcast read of the input feeds CPT FMAs), so every shared read is
 // a broadcast or a contiguous row. YT = float reproduces the Triton kernel kern_enc._sub_conv01 bit for bit (same
 // SiLU instructions and summation order) but is no faster than it on T4. YT = half rounds the SiLU output to fp16:
-// about 2% faster end to end, but 17 more edits than 0.5.4 over full LibriSpeech test-clean + test-other, so the
-// pipeline uses the Triton kernel unless SKIM_SUBK=1.
+// about 4% faster end to end, but 16 more edits than 0.5.4 over full LibriSpeech test-clean + test-other (1,935
+// vs 1,919), so the pipeline uses the Triton kernel unless SKIM_SUBK=1.
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <cstdint>

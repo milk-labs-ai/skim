@@ -5,8 +5,8 @@
     rows = model.transcribe(wavs, timestamps=True)  # [(text, route, words)] in input order
 
 Takes 16 kHz mono float32 clips of 0.1-11 s (the range the benchmark and the WER checks cover); longer queues are
-run 256 clips at a time. The subsampler front runs the Triton kernel; SKIM_SUBK=1 switches to cu/sub.cu, about 2%
-faster but 17 more edits than 0.5.4 over full LibriSpeech test-clean + test-other.
+run 256 clips at a time. The subsampler front runs the Triton kernel; SKIM_SUBK=1 switches to cu/sub.cu, about 4%
+faster but 16 more edits than 0.5.4 over full LibriSpeech test-clean + test-other (1,935 vs 1,919).
 """
 import os
 
