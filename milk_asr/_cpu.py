@@ -153,9 +153,11 @@ def fold(model, path=""):
         and path.startswith("model.encoder.")
         and _amx.fusable([model.q_proj, model.k_proj, model.v_proj])
     ):
-        result.q_proj, result.k_proj, result.v_proj = _amx.fuse_projections(
-            [model.q_proj, model.k_proj, model.v_proj]
-        )
+        layers = [model.q_proj, model.k_proj, model.v_proj]
+        qkv = _amx.fused(layers)
+        if _amx.EncoderAttention.usable(model, qkv):
+            return _amx.EncoderAttention(model, qkv, result.o_proj).eval()
+        result.q_proj, result.k_proj, result.v_proj = _amx.slices(_amx.Shared(qkv), layers)
     if kind == "CohereAsrV2EncoderConvolutionModule" and path.startswith("model.encoder."):
         pw1 = getattr(result.pointwise_conv1, "proj", None)
         pw2 = getattr(result.pointwise_conv2, "proj", None)

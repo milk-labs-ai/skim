@@ -94,6 +94,11 @@ def kernel():
     lib.amx_prep_taps.restype = ct.c_int
     lib.head_norm.argtypes = [ct.c_int] * 3 + [ct.c_void_p] * 4 + [ct.c_float, ct.c_int, ct.c_void_p]
     lib.head_norm.restype = ct.c_int
+    lib.qkv_heads.argtypes = (
+        [ct.c_int] * 4 + [ct.c_void_p, ct.c_long] + [ct.c_void_p] * 2 + [ct.c_float]
+        + [ct.c_void_p] * 5
+    )
+    lib.qkv_heads.restype = ct.c_int
     if not lib.amx_init():
         return None
     return lib
@@ -548,8 +553,78 @@ class Slice(torch.nn.Module):
         return y
 
 
+class EncoderAttention(torch.nn.Module):
+    """Encoder self-attention on one AMX product for q, k and v.
+
+    A compiled pass applies the per-head RMS norms and the rotary embedding and writes
+    each head contiguously, then SDPA and the output product run as in the stock
+    module. `qkv` takes the block's attention norm with absorb_norm.
+    """
+
+    def __init__(self, original, qkv, o_proj):
+        super().__init__()
+        self.qkv, self.o_proj = qkv, o_proj
+        self.heads, self.head_dim = original.config.num_attention_heads, original.head_dim
+        self.scaling = original.scaling
+        self.q_weight = original.q_norm.weight.detach().float().contiguous()
+        self.k_weight = original.k_norm.weight.detach().float().contiguous()
+        self.eps = float(original.q_norm.variance_epsilon)
+        self.lib = kernel()
+
+    @staticmethod
+    def usable(original, qkv):
+        config = getattr(original, "config", None)
+        q_norm, k_norm = getattr(original, "q_norm", None), getattr(original, "k_norm", None)
+        heads = getattr(config, "num_attention_heads", None)
+        d = getattr(original, "head_dim", None)
+        return (
+            kernel() is not None
+            and isinstance(qkv, AmxLinear)
+            and getattr(config, "_attn_implementation", None) == "sdpa"
+            and getattr(config, "num_key_value_heads", None) == heads
+            and isinstance(d, int)
+            and d % 32 == 0
+            and d <= 256
+            and qkv.out_features == 3 * heads * d
+            and rms_norm(q_norm)
+            and rms_norm(k_norm)
+            and q_norm.variance_epsilon == k_norm.variance_epsilon
+            and tuple(q_norm.weight.shape) == tuple(k_norm.weight.shape) == (d,)
+            and not original.training
+        )
+
+    def forward(self, hidden_states, position_embeddings, attention_mask, **kwargs):
+        b, t, _ = hidden_states.shape
+        h, d = self.heads, self.head_dim
+        cos, sin = position_embeddings
+        if cos.shape != (1, t, d) or sin.shape != (1, t, d):
+            raise RuntimeError("Unexpected rotary embedding shape")
+        cos = cos.float().contiguous()
+        sin = sin.float().contiguous()
+        y = self.qkv(hidden_states).reshape(b * t, 3 * h * d)
+        if y.stride(1) != 1:
+            y = y.contiguous()
+        q, k, v = (torch.empty(b, h, t, d) for _ in range(3))
+        if not self.lib.qkv_heads(
+            b, t, h, d, y.data_ptr(), y.stride(0), self.q_weight.data_ptr(),
+            self.k_weight.data_ptr(), self.eps, cos.data_ptr(), sin.data_ptr(),
+            q.data_ptr(), k.data_ptr(), v.data_ptr(),
+        ):
+            raise RuntimeError("Attention head kernel rejected its inputs")
+        out = torch.nn.functional.scaled_dot_product_attention(
+            q, k, v, attn_mask=attention_mask, dropout_p=0.0, scale=self.scaling
+        )
+        out = out.transpose(1, 2).reshape(b, t, h * d)
+        return self.o_proj(out), None
+
+
 def fuse_projections(layers):
     """Replace same-input projections with slices of one AMX product."""
+    return slices(Shared(fused(layers)), layers)
+
+
+def fused(layers):
+    """One AMX product for same-input projections, their outputs side by side."""
     weight = torch.cat([exact(l) for l in layers])
     if any(l.bias is not None for l in layers):
         bias = torch.cat(
@@ -558,8 +633,7 @@ def fuse_projections(layers):
     else:
         bias = None
     scales = torch.cat([l.scales for l in layers])
-    shared = Shared(AmxLinear(weight, bias, layers[0].hadamard_block, scales).eval())
-    return slices(shared, layers)
+    return AmxLinear(weight, bias, layers[0].hadamard_block, scales).eval()
 
 
 def slices(shared, layers):
@@ -662,7 +736,11 @@ def absorb_norms(block):
     if isinstance(conv, Convolution) and rms_norm(getattr(block, "norm_conv", None)):
         conv.pointwise1.absorb_norm(block.norm_conv)
         block.norm_conv = torch.nn.Identity()
-    q = getattr(getattr(block, "self_attn", None), "q_proj", None)
+    attn = getattr(block, "self_attn", None)
+    if isinstance(attn, EncoderAttention) and rms_norm(getattr(block, "norm_self_att", None)):
+        attn.qkv.absorb_norm(block.norm_self_att)
+        block.norm_self_att = torch.nn.Identity()
+    q = getattr(attn, "q_proj", None)
     if isinstance(q, Slice) and rms_norm(getattr(block, "norm_self_att", None)):
         q.shared.linear.absorb_norm(block.norm_self_att)
         block.norm_self_att = torch.nn.Identity()

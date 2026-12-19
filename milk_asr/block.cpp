@@ -100,3 +100,53 @@ extern "C" int head_norm(int B, int T, int C, const float* x, const float* mask,
   }
   return 1;
 }
+
+// Encoder attention heads from one product's rows: x holds B * T rows of ldx values,
+// q at column 0, k at H * D and v at 2 * H * D. Each head of q and k gets an RMS
+// norm over its D values (weights qw, kw), then the rotary embedding with cos and
+// sin ([T][D]): y = x * cos + rotate_half(x) * sin. v is copied. Outputs are
+// [B][H][T][D], the layout attention reads. The norm follows torch: the mean of
+// squares is their sum divided by D, then x * (1 / sqrt(mean + eps)) * weight.
+extern "C" int qkv_heads(int B, int T, int H, int D, const float* x, long ldx,
+                         const float* qw, const float* kw, float eps, const float* cos,
+                         const float* sin, float* q, float* k, float* v) {
+  if (D % 32 || D > 256 || T < 1 || ldx < 3L * H * D) return 0;
+  const int n = D / 16, half = n / 2;
+  const __m512 zero = _mm512_setzero_ps();
+  const __m512i sign = _mm512_set1_epi32(INT32_MIN);
+  for (int b = 0; b < B; ++b)
+    for (int t = 0; t < T; ++t) {
+      const float* r = x + ((size_t)b * T + t) * ldx;
+      const float* c = cos + (size_t)t * D;
+      const float* s = sin + (size_t)t * D;
+      for (int h = 0; h < H; ++h) {
+        const size_t at = (((size_t)b * H + h) * T + t) * D;
+        for (int which = 0; which < 2; ++which) {
+          const float* src = r + (size_t)which * H * D + (size_t)h * D;
+          const float* w = which ? kw : qw;
+          float* dst = (which ? k : q) + at;
+          __m512 e[16];
+          __m512 sq = zero;
+          for (int i = 0; i < n; ++i) {
+            e[i] = _mm512_loadu_ps(src + 16 * i);
+            sq = _mm512_add_ps(sq, _mm512_mul_ps(e[i], e[i]));
+          }
+          const float mean = _mm512_reduce_add_ps(sq) / (float)D;
+          const __m512 inv = _mm512_set1_ps(1.0f / sqrtf(mean + eps));
+          for (int i = 0; i < n; ++i)
+            e[i] = _mm512_mul_ps(_mm512_loadu_ps(w + 16 * i), _mm512_mul_ps(e[i], inv));
+          for (int i = 0; i < n; ++i) {
+            const __m512 rot =
+                i < half ? _mm512_castsi512_ps(_mm512_xor_si512(_mm512_castps_si512(e[i + half]), sign))
+                         : e[i - half];
+            _mm512_storeu_ps(dst + 16 * i,
+                             _mm512_add_ps(_mm512_mul_ps(e[i], _mm512_loadu_ps(c + 16 * i)),
+                                           _mm512_mul_ps(rot, _mm512_loadu_ps(s + 16 * i))));
+          }
+        }
+        const float* src = r + 2 * (size_t)H * D + (size_t)h * D;
+        memcpy(v + at, src, sizeof(float) * (size_t)D);
+      }
+    }
+  return 1;
+}
