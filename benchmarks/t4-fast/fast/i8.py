@@ -7,15 +7,18 @@ import torch
 
 CU = os.environ.get("SKIM_CU", os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "cu"))
 CUDA = os.environ.get("SKIM_CUDA", "/tmp/cuda")  # nvcc 12.8 + CUTLASS 3.9.2 (setup_cuda.sh)
-NVCC = [f"{CUDA}/bin/nvcc", "-O3", "-std=c++17", "-arch=sm_75", "--shared", "-Xcompiler", "-fPIC",
+CC = torch.cuda.get_device_capability()
+SM = f"sm_{CC[0]}{CC[1]}"  # build for the GPU in use: sm_75 (T4), sm_86 (A10G), sm_89 (L4), sm_80 (A100)
+SM80 = CC >= (8, 0)  # multistage cp.async + mma.m16n8k32 GEMMs (cu/i8gemm.cu, -DSKIM_SM80)
+NVCC = [f"{CUDA}/bin/nvcc", "-O3", "-std=c++17", f"-arch={SM}", "--shared", "-Xcompiler", "-fPIC",
         "--expt-relaxed-constexpr", f"-I{CUDA}/cutlass/include", f"-I{CUDA}/include", f"-L{CUDA}/lib",
         "-cudart", "shared"]
 
 
 def _build(name):
-    src, so = f"{CU}/{name}.cu", f"{CU}/{name}.so"
+    src, so = f"{CU}/{name}.cu", f"{CU}/{name}.{SM}.so"
     if not os.path.exists(so) or os.path.getmtime(so) < os.path.getmtime(src):
-        subprocess.run(NVCC + ["-o", so, src], check=True)
+        subprocess.run(NVCC + (["-DSKIM_SM80"] if SM80 else []) + ["-o", so, src], check=True)
     return ct.CDLL(so)
 
 
@@ -30,7 +33,16 @@ _q.glu_dw_q.argtypes = [I, I, VP, VP, VP, VP, VP, VP, VP, I, VP, VP]
 _q.quant.argtypes = [I, VP, LL, VP, I, I, VP, VP, I, VP]
 _q.qkv_rope.argtypes = [VP] * 11 + [ct.c_float, I, VP]
 _ws = None
-CFG = {}  # (N, K) -> tile config (0: 128x128x64, 1: 128x256x64)
+CFG = {}  # (N, K) -> tile config for large-M (encoder) GEMMs; see cu/i8gemm.cu for the numbers. Default 0.
+if os.environ.get("SKIM_ENC_CFG"):  # "N:K:cfg,N:K:cfg" or a single cfg for every shape (tuning, ebench.py)
+    v = os.environ["SKIM_ENC_CFG"]
+    if ":" in v:
+        for e in v.split(","):
+            n, k, c = map(int, e.split(":"))
+            CFG[(n, k)] = c
+    else:
+        DEFAULT = int(v)
+DEFAULT = globals().get("DEFAULT", 0)
 
 
 def _st():
@@ -52,7 +64,7 @@ def gemm(a, sa, w, sw, bias, out, residual=False, cfg=None):
     if _ws is None:
         _ws = torch.empty(16 << 20, dtype=torch.uint8, device="cuda")
     if cfg is None:
-        cfg = CFG.get((N, K), 0)
+        cfg = CFG.get((N, K), DEFAULT)
     _chk(_g.i8_gemm(cfg, int(residual), M, N, K, a.data_ptr(), w.data_ptr(), sa.data_ptr(), sw.data_ptr(),
                     bias.data_ptr(), out.data_ptr(), _ws.data_ptr(), _ws.numel(), _st()), "i8_gemm")
     return out
