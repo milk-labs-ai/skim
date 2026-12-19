@@ -421,7 +421,7 @@ extern "C" int amx_gemm_q_swiglu(int M, int Mp, int N, int K, const uint16_t* A,
   return 1;
 }
 
-// Decoder products for up to 8 rows on AMX 8-bit tiles, from the 4-bit weights as
+// Decoder products for up to 32 rows on AMX 8-bit tiles, from the 4-bit weights as
 // q4_vnni packs them (q4.cpp): y = x * W^T + bias with W = (q - 8) * scale.
 //
 // Each row is a 30-bit fixed-point integer X = round(x * 2^F) in four balanced signed
@@ -435,7 +435,7 @@ namespace {
 struct Rows8 {
   int8_t* d = nullptr;     // [Mp][4][K], Mp = 4 * ceil(M / 4) rows; padding is zero
   int32_t* sum = nullptr;  // [M][4][K/128]
-  float unit[8];
+  float unit[32];
   size_t cap = 0;
 };
 
@@ -485,7 +485,7 @@ int digits8(int M, int K, const float* x, long ldx, Rows8& t) {
 
 extern "C" int q4_amx8(int M, int N, int K, const float* x, long ldx, int rotate,
                        const uint8_t* qw, const float* sc, const float* bias, float* y) {
-  if (M < 1 || M > 8 || N < 16 || N % 16 || K < 128 || K % 128 || ldx < K) return 0;
+  if (M < 1 || M > 32 || N < 16 || N % 16 || K < 128 || K % 128 || ldx < K) return 0;
   static thread_local Rows8 t;
   static thread_local float* buf = nullptr;
   static thread_local size_t cap = 0;
@@ -516,7 +516,7 @@ extern "C" int q4_amx8(int M, int N, int K, const float* x, long ldx, int rotate
   alignas(64) uint8_t bt[32][64];
   alignas(64) int32_t c[16][16];
   for (int nb = 0; nb < N / 16; ++nb) {
-    __m512 acc[8];
+    __m512 acc[32];
     for (int m = 0; m < M; ++m) acc[m] = _mm512_setzero_ps();
     const uint8_t* w = qw + (size_t)nb * G * 1024;
     const float* s = sc + (size_t)nb * G * 16;

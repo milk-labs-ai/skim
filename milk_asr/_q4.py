@@ -18,6 +18,9 @@ import torch.nn.functional as F
 from . import runtime
 
 ROWS = 8
+# Rows the 8-bit tile kernel takes. A decoder prompt of six tokens for four items is
+# 24 rows, about twice as fast on tiles as on the wide AMX path.
+TILE_ROWS = 32
 
 
 @lru_cache(maxsize=1)
@@ -171,7 +174,8 @@ class Q4Linear(torch.nn.Module):
 
             self.vnni = pack_vnni(packed, self.scales)
             self.tiles = _amx.int8()
-        # More than ROWS rows: `wide` if given (exact weights on AMX), else `dense`.
+        # More than ROWS rows (TILE_ROWS with 8-bit tiles): `wide` if given (exact
+        # weights on AMX), else `dense`.
         self.wide = wide
         self.dense = None if wide is not None else dense
         self.bias = None if bias is None else bias.detach().float().contiguous()
@@ -181,7 +185,8 @@ class Q4Linear(torch.nn.Module):
     def forward(self, x):
         shape = x.shape[:-1]
         rows = x.reshape(-1, self.in_features)
-        if rows.shape[0] > ROWS or x.dtype != torch.float32:
+        limit = TILE_ROWS if self.tiles is not None else ROWS
+        if rows.shape[0] > limit or x.dtype != torch.float32:
             if self.wide is not None:
                 return self.wide(x)
             return F.linear(x, self.dense, self.bias)

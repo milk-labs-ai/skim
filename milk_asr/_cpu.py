@@ -1,6 +1,8 @@
 """CPU inference with one cached projection per request."""
 
 from copy import copy
+from functools import lru_cache
+import inspect
 import multiprocessing as mp
 import torch
 from . import _amx, _q4, policy, runtime
@@ -56,6 +58,51 @@ class OneProjection(torch.nn.Module):
             self.value = self.original(x)
             self.source = x
         return self.value
+
+
+class LastPositions(torch.nn.Module):
+    """The output head, for only the positions `keep` names while it is set."""
+
+    def __init__(self, head):
+        super().__init__()
+        self.head = head
+        self.keep = 0
+
+    def forward(self, hidden_states):
+        keep = self.keep
+        if isinstance(keep, int):
+            if keep:
+                hidden_states = hidden_states[:, -keep:, :]
+        else:
+            hidden_states = hidden_states[:, keep, :]
+        return self.head(hidden_states)
+
+
+@lru_cache(maxsize=None)
+def keeps_last(cls):
+    """A subclass whose forward takes `logits_to_keep`, as other generation models do.
+
+    Generation reads only the last position's logits. With the argument in the
+    signature, generate passes 1, and the prompt step projects one row per item
+    through the output head instead of the whole prompt.
+    """
+    base = cls.forward
+
+    def forward(self, *args, logits_to_keep=0, **kwargs):
+        self.proj_out.keep = logits_to_keep
+        try:
+            return base(self, *args, **kwargs)
+        finally:
+            self.proj_out.keep = 0
+
+    signature = inspect.signature(base)
+    params = list(signature.parameters.values())
+    extra = inspect.Parameter("logits_to_keep", inspect.Parameter.KEYWORD_ONLY, default=0)
+    rest = [p for p in params if p.kind is not p.VAR_KEYWORD]
+    var = [p for p in params if p.kind is p.VAR_KEYWORD]
+    forward.__signature__ = signature.replace(parameters=rest + [extra] + var)
+    forward.__doc__ = base.__doc__
+    return type(cls.__name__, (cls,), {"forward": forward, "__module__": cls.__module__})
 
 
 def fork(module):
@@ -186,6 +233,13 @@ def fold(model, path=""):
         result.config._attn_implementation = DECODE_ATTENTION
     if kind == "CohereAsrV2EncoderSubsamplingConv2D":
         return ChannelsLastSubsampler(result).eval()
+    if (
+        kind == "CohereAsrV2ForConditionalGeneration"
+        and isinstance(getattr(result, "proj_out", None), torch.nn.Module)
+        and "logits_to_keep" not in inspect.signature(type(model).forward).parameters
+    ):
+        result.proj_out = LastPositions(result.proj_out)
+        result.__class__ = keeps_last(type(model))
     return result
 
 
