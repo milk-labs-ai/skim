@@ -28,6 +28,8 @@ def pick(B, N):
     4 = 32x32x64, 2 = 64x64x64, 0 = 128x128x64."""
     if FIXED is not None:
         return int(FIXED)
+    if i8.SM80:
+        return pick80(B, N)
     if B <= 32:
         return 4
     if B <= 64:
@@ -35,6 +37,18 @@ def pick(B, N):
     if B <= 128:
         return 0 if N >= 6144 else 2
     return 0 if N >= 2048 else 2
+
+
+def pick80(B, N):
+    """sm_80+ (L4, measured with gbench.py): 2 = 64x64x64, 4 = 32x32x64, 8 = 64x128x64, 10 = 64x64x128,
+    0 = 128x128x64, 7 = 128x64x64, all multistage. N = 1024 also covers the K = 3072 down projection."""
+    if B <= 32:
+        return {2048: 10, 6144: 8}.get(N, 4 if N >= 16384 and B <= 16 else 8 if N >= 16384 else 10)
+    if B <= 64:
+        return {1024: 10, 2048: 2}.get(N, 8)
+    if B <= 128:
+        return 10 if N <= 1024 else 8
+    return {1024: 8, 2048: 2, 6144: 0}.get(N, 7)
 
 
 @triton.jit

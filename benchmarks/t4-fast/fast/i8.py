@@ -34,6 +34,8 @@ _q.quant.argtypes = [I, VP, LL, VP, I, I, VP, VP, I, VP]
 _q.qkv_rope.argtypes = [VP] * 11 + [ct.c_float, I, VP]
 _ws = None
 CFG = {}  # (N, K) -> tile config for large-M (encoder) GEMMs; see cu/i8gemm.cu for the numbers. Default 0.
+if SM80:  # measured on an L4 with ebench.py (117.9 ms of encoder GEMMs per pass vs 126.0 ms all-c0)
+    CFG.update({(1536, 768): 11, (4608, 768): 11})
 if os.environ.get("SKIM_ENC_CFG"):  # "N:K:cfg,N:K:cfg" or a single cfg for every shape (tuning, ebench.py)
     v = os.environ["SKIM_ENC_CFG"]
     if ":" in v:
