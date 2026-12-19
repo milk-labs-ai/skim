@@ -236,6 +236,8 @@ def fold(model, path=""):
         AttentionInterface.register(DECODE_ATTENTION, _q4.attention)
         result.config = copy(model.config)
         result.config._attn_implementation = DECODE_ATTENTION
+        if _q4.CrossAttention.usable(result, DECODE_ATTENTION):
+            return _q4.CrossAttention(result).eval()
     if kind == "CohereAsrV2EncoderSubsamplingConv2D":
         return ChannelsLastSubsampler(result).eval()
     if (

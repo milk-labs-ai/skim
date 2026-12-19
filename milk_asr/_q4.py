@@ -248,6 +248,52 @@ def fuse(layers, wide=None):
     return Q4Linear(None, scales, dense, bias, block, big, packed=packed).eval()
 
 
+class CrossAttention(torch.nn.Module):
+    """Decoder cross-attention with a short path for decoding steps.
+
+    Once the cache holds this layer's encoder keys and values, a step runs the query
+    product, its per-head norm, `attention` and the output product, as the stock
+    module does without its per-call bookkeeping. The first call, which projects the
+    encoder frames, runs the stock module.
+    """
+
+    def __init__(self, original):
+        super().__init__()
+        self.original = original
+        self.layer_idx = original.layer_idx
+        self.head_dim = original.head_dim
+        self.scaling = original.scaling
+
+    @staticmethod
+    def usable(original, implementation):
+        """`implementation`: the attention name that resolves to `attention`."""
+        return (
+            kernel() is not None
+            and type(original).__name__ == "CohereAsrV2CrossAttention"
+            and getattr(original.config, "_attn_implementation", None) == implementation
+            and isinstance(getattr(original, "head_dim", None), int)
+            and not original.training
+        )
+
+    def forward(self, hidden_states, encoder_hidden_states=None, attention_mask=None,
+                cache=None, **kwargs):
+        stock = self.original
+        if cache is None or not cache.is_updated.get(self.layer_idx):
+            return stock(
+                hidden_states, encoder_hidden_states=encoder_hidden_states,
+                attention_mask=attention_mask, cache=cache, **kwargs,
+            )
+        layer = cache.cross_attention_cache.layers[self.layer_idx]
+        b, t = hidden_states.shape[:-1]
+        q = stock.q_proj(hidden_states).view(b, t, -1, self.head_dim)
+        q = stock.q_norm(q).transpose(1, 2)
+        out, weights = attention(
+            stock, q, layer.keys, layer.values, attention_mask, dropout=0.0,
+            scaling=self.scaling, **kwargs,
+        )
+        return stock.o_proj(out.reshape(b, t, -1).contiguous()), weights
+
+
 class DecoderAttention(torch.nn.Module):
     """Decoder self-attention on one 4-bit product for q, k and v.
 
