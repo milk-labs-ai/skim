@@ -1,5 +1,6 @@
 // Skim CPU encoder block kernels over (batch, time, channel) FP32 rows.
 #include <immintrin.h>
+#include <math.h>
 #include <stdint.h>
 #include <string.h>
 
@@ -47,6 +48,53 @@ extern "C" int block_conv(int B, int T, int C, int k, const float* x,
         acc = _mm512_add_ps(_mm512_mul_ps(acc, _mm512_loadu_ps(scale + c)),
                             _mm512_loadu_ps(shift + c));
         _mm512_storeu_ps(o + c, skim::silu_ps(acc));
+      }
+    }
+  }
+  return 1;
+}
+
+// The alignment head's masked GroupNorm with one group, on channels-last frames:
+// for each batch item, mean and biased variance over the channels of the frames
+// where mask is nonzero, then ((x - mean) / sqrt(var + eps)) * w + b, times the mask,
+// as the stock module computes them in FP32. The statistics are summed in double.
+// x: (B, T, C). out: (B, T + 2 * pad, C) with `pad` zero frames on each side.
+extern "C" int head_norm(int B, int T, int C, const float* x, const float* mask,
+                         const float* w, const float* bias, float eps, int pad,
+                         float* out) {
+  if (B < 1 || T < 1 || C % 16 || pad < 0) return 0;
+  const int Tp = T + 2 * pad;
+  for (int b = 0; b < B; ++b) {
+    const float* xb = x + (size_t)b * T * C;
+    const float* mb = mask + (size_t)b * T;
+    float* ob = out + (size_t)b * Tp * C;
+    double sum = 0;
+    long count = 0;
+    for (int t = 0; t < T; ++t) {
+      if (mb[t] == 0.0f) continue;
+      for (int c = 0; c < C; ++c) sum += xb[(size_t)t * C + c];
+      count += C;
+    }
+    const double mean = count ? sum / count : 0.0;
+    double ss = 0;
+    for (int t = 0; t < T; ++t) {
+      if (mb[t] == 0.0f) continue;
+      for (int c = 0; c < C; ++c) {
+        const double d = xb[(size_t)t * C + c] - mean;
+        ss += d * d;
+      }
+    }
+    const __m512 mu = _mm512_set1_ps((float)mean);
+    const __m512 sd = _mm512_set1_ps(sqrtf((float)(count ? ss / count : 0.0) + eps));
+    memset(ob, 0, (size_t)pad * C * sizeof(float));
+    memset(ob + (size_t)(pad + T) * C, 0, (size_t)pad * C * sizeof(float));
+    for (int t = 0; t < T; ++t) {
+      float* o = ob + (size_t)(pad + t) * C;
+      const __m512 keep = _mm512_set1_ps(mb[t]);
+      for (int c = 0; c < C; c += 16) {
+        __m512 v = _mm512_div_ps(_mm512_sub_ps(_mm512_loadu_ps(xb + (size_t)t * C + c), mu), sd);
+        v = _mm512_add_ps(_mm512_mul_ps(v, _mm512_loadu_ps(w + c)), _mm512_loadu_ps(bias + c));
+        _mm512_storeu_ps(o + c, _mm512_mul_ps(v, keep));
       }
     }
   }

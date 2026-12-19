@@ -90,6 +90,10 @@ def kernel():
     lib.block_conv.restype = ct.c_int
     lib.q4_amx8.argtypes = [ct.c_int] * 3 + [ct.c_void_p, ct.c_long, ct.c_int] + [ct.c_void_p] * 4
     lib.q4_amx8.restype = ct.c_int
+    lib.amx_prep_taps.argtypes = [ct.c_int] * 4 + [ct.c_long] + [ct.c_int] * 2 + [ct.c_void_p] * 2
+    lib.amx_prep_taps.restype = ct.c_int
+    lib.head_norm.argtypes = [ct.c_int] * 3 + [ct.c_void_p] * 4 + [ct.c_float, ct.c_int, ct.c_void_p]
+    lib.head_norm.restype = ct.c_int
     if not lib.amx_init():
         return None
     return lib
@@ -309,6 +313,137 @@ class AmxTimeHead(torch.nn.Module):
 
     def forward(self, hidden_states):
         return self.linear(hidden_states)
+
+
+class TapConv(torch.nn.Module):
+    """A length-preserving Conv1d over channels-last frames, its taps read in place.
+
+    Input: (batch, frames + 2 * padding, channels) with the zero padding in place.
+    Output: (batch, frames, out channels). The weight is reordered to (tap, channel)
+    inputs, exactly.
+    """
+
+    def __init__(self, conv):
+        super().__init__()
+        k, d, p = conv.kernel_size[0], conv.dilation[0], conv.padding[0]
+        if (
+            conv.groups != 1 or conv.stride != (1,) or conv.padding_mode != "zeros"
+            or 2 * p != d * (k - 1) or conv.in_channels % 32
+        ):
+            raise ValueError("Unsupported convolution")
+        self.taps, self.dilation, self.padding = k, d, p
+        self.channels = conv.in_channels
+        weight = conv.weight.detach().float().permute(0, 2, 1).reshape(conv.out_channels, -1)
+        self.linear = AmxLinear(weight, conv.bias)
+
+    def forward(self, padded, frames):
+        b, c = padded.shape[0], self.channels
+        m = b * frames
+        mp = -(-m // 16) * 16
+        limbs = scratch(3 * mp * c * self.taps)
+        if not self.linear.lib.amx_prep_taps(
+            m, mp, c, self.taps, self.dilation * c, frames, padded.shape[1],
+            padded.data_ptr(), limbs.data_ptr(),
+        ):
+            raise RuntimeError("AMX kernel rejected its inputs")
+        return self.linear.product(limbs, m, mp, (b, frames))
+
+
+class Projector(torch.nn.Module):
+    """The alignment head's projector with channels-last frames underneath.
+
+    Returns the stock (batch, channels, frames) shape as a view of (batch, frames,
+    channels) memory, which BoundaryHead reads without a copy.
+    """
+
+    def __init__(self, original):
+        super().__init__()
+        e = original.encoder_projection
+        self.encoder_projection = AmxLinear(e.weight.detach().float(), e.bias)
+        self.subframe_embeddings = original.subframe_embeddings
+        self.mel = TapConv(original.mel_projection)
+
+    @staticmethod
+    def usable(original):
+        mel = original.mel_projection
+        return (
+            kernel() is not None
+            and original.encoder_projection.in_features % 32 == 0
+            and mel.in_channels % 32 == 0 and mel.groups == 1 and mel.stride == (1,)
+            and 2 * mel.padding[0] == mel.dilation[0] * (mel.kernel_size[0] - 1)
+        )
+
+    def forward(self, hidden_states, input_features):
+        frames = input_features.shape[1]
+        h = self.encoder_projection(hidden_states)[:, :, None] + self.subframe_embeddings
+        h = h.flatten(start_dim=1, end_dim=2)
+        if h.shape[1] < frames:
+            h = torch.nn.functional.pad(h, (0, 0, 0, frames - h.shape[1]))
+        p = self.mel.padding
+        features = torch.nn.functional.pad(input_features.float(), (0, 0, p, p)).contiguous()
+        return (h[:, :frames] + self.mel(features, frames)).transpose(1, 2)
+
+
+class BoundaryHead(torch.nn.Module):
+    """The word boundary head on channels-last frames.
+
+    Each block's masked GroupNorm writes the time-padded input of its dilated
+    convolution, which reads its taps in place; the pointwise convolution is one
+    product over frames. The classifier keeps the stock module.
+    """
+
+    def __init__(self, original):
+        super().__init__()
+        self.blocks = torch.nn.ModuleList()
+        for block in original.blocks:
+            unit = torch.nn.Module()
+            unit.norm_weight = block.norm.weight.detach().float().contiguous()
+            unit.norm_bias = block.norm.bias.detach().float().contiguous()
+            unit.eps = float(block.norm.eps)
+            unit.conv = TapConv(block.conv)
+            unit.activation = block.activation
+            pw = block.pointwise_conv
+            unit.pointwise = AmxLinear(pw.weight.detach().float().reshape(pw.out_channels, -1), pw.bias)
+            self.blocks.append(unit)
+        self.classifier = original.classifier
+        self.lib = kernel()
+
+    @staticmethod
+    def usable(original):
+        if kernel() is None:
+            return False
+        for block in original.blocks:
+            norm, conv, pw = block.norm, block.conv, block.pointwise_conv
+            if (
+                norm.num_groups != 1 or not norm.affine or conv.groups != 1
+                or conv.stride != (1,) or conv.padding_mode != "zeros"
+                or 2 * conv.padding[0] != conv.dilation[0] * (conv.kernel_size[0] - 1)
+                or conv.in_channels % 32 or conv.in_channels != conv.out_channels
+                or pw.kernel_size != (1,) or pw.groups != 1
+            ):
+                return False
+        return True
+
+    def forward(self, hidden_states, padding_mask=None):
+        x = hidden_states.transpose(1, 2)
+        if not x.is_contiguous() or x.dtype != torch.float32:
+            x = x.float().contiguous()
+        b, frames, c = x.shape
+        if padding_mask is None:
+            mask = torch.ones(b, frames)
+        else:
+            mask = padding_mask.float().contiguous()
+        for unit in self.blocks:
+            p = unit.conv.padding
+            padded = torch.empty(b, frames + 2 * p, c)
+            if not self.lib.head_norm(
+                b, frames, c, x.data_ptr(), mask.data_ptr(), unit.norm_weight.data_ptr(),
+                unit.norm_bias.data_ptr(), unit.eps, p, padded.data_ptr(),
+            ):
+                raise RuntimeError("Norm kernel rejected its inputs")
+            h = unit.activation(unit.conv(padded, frames))
+            x = x + unit.pointwise(h)
+        return self.classifier(x.transpose(1, 2)).transpose(1, 2)
 
 
 def exact(layer):

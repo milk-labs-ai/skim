@@ -564,3 +564,25 @@ extern "C" int q4_amx8(int M, int N, int K, const float* x, long ldx, int rotate
   _tile_release();
   return 1;
 }
+
+// Limbs of the rows of a time convolution, read in place: row m = b * T + t takes
+// `taps` segments of C values, segment j at x + (b * Tpad + t) * C + j * seg, so
+// input k = j * C + c. x holds each batch item's frames with their zero padding
+// (Tpad frames apart). Rows M to Mp are zero. Three limbs, as amx_prep.
+extern "C" int amx_prep_taps(int M, int Mp, int C, int taps, long seg, int T, int Tpad,
+                             const float* x, uint16_t* out) {
+  const int K = C * taps;
+  if (Mp % 16 || Mp < M || C % 32 || taps < 1 || T < 1) return 0;
+  const size_t plane = (size_t)Mp * K;
+  for (int m = 0; m < Mp; ++m) {
+    const size_t row = (size_t)(m / 16) * 16 * K + (size_t)(m % 16) * 32;
+    const float* src = m < M ? x + ((size_t)(m / T) * Tpad + m % T) * C : nullptr;
+    for (int j = 0; j < taps; ++j)
+      for (int c = 0; c < C; c += 16) {
+        const int k = j * C + c;
+        const __m512 v = src ? _mm512_loadu_ps(src + j * seg + c) : _mm512_setzero_ps();
+        limbs_out(v, 3, plane, out + row + (size_t)(k / 32) * 512 + (k % 32));
+      }
+  }
+  return 1;
+}

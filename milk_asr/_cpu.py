@@ -111,6 +111,10 @@ def fold(model, path=""):
         if _amx.kernel() is not None:
             wide = lambda w, b, h, s: _amx.AmxLinear(w, b, h, s).eval()
         return _q4.head(model, wide)
+    if path == "alignment_head.word_boundary_head." and _amx.BoundaryHead.usable(model):
+        return _amx.BoundaryHead(model).eval()
+    if path == "alignment_head.projector." and _amx.Projector.usable(model):
+        return _amx.Projector(model).eval()
     if (
         path.startswith("alignment_head.")
         and _amx.kernel() is not None
