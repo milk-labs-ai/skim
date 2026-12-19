@@ -63,6 +63,9 @@ class ChannelsLastSubsampler(nn.Module):
                 self.rest.append(layer)
         self.linear = original.linear
         self.fast = self._compiled(layers)
+        # Registered so that walks over the model's modules reach the AMX products.
+        if self.fast is not None:
+            self.products = nn.ModuleList([stage[3] for stage in self.fast[2]] + [self.fast[4]])
 
     def _compiled(self, layers):
         """Kernel operands, or None when the layout differs from the release's."""

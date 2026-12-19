@@ -87,11 +87,12 @@ extern "C" int amx_prep(int M, int Mp, int K, long ldx, int rotate, int limbs,
 // amx_prep with the layer before the product folded in. mode 1: RMS norm of each
 // row, weight * (x * rsqrt(mean(x * x) + eps)), as torch computes it but for the
 // order of the mean's sum. mode 2: SiLU(x) * y for row x and y = x + K, so ldx is at
-// least 2K. Always three limbs.
+// least 2K.
 extern "C" int amx_prep_ex(int M, int Mp, int K, long ldx, int rotate, int mode,
-                           const float* x, const float* w, float eps,
+                           int limbs, const float* x, const float* w, float eps,
                            uint16_t* out) {
-  if (Mp % 16 || Mp < M || K % 32 || (rotate && K % 128) || mode < 0 || mode > 2)
+  if (Mp % 16 || Mp < M || K % 32 || (rotate && K % 128) || mode < 0 || mode > 2 ||
+      limbs < 1 || limbs > 3)
     return 0;
   if (mode == 1 && (K % 64 || !w)) return 0;
   const size_t plane = (size_t)Mp * K;
@@ -135,7 +136,7 @@ extern "C" int amx_prep_ex(int M, int Mp, int K, long ldx, int rotate, int mode,
       if (rotate && m < M) skim::rotate128(v);
       for (int j = 0; j < n; ++j) {
         const int kk = k + 16 * j;
-        limbs_out(v[j], 3, plane, out + row + (size_t)(kk / 32) * 512 + (kk % 32));
+        limbs_out(v[j], limbs, plane, out + row + (size_t)(kk / 32) * 512 + (kk % 32));
       }
     }
   }
@@ -252,10 +253,11 @@ extern "C" int amx_gemm(int Mp, int N, int K, const uint16_t* A,
 
 namespace {
 
-// One group of one 16- or 32-row by 32-column block, added to C.
+// One group of one 16- or 32-row by 32-column block, added to C, from the first L
+// limbs of the activations.
 // tiles: the group's eight B tiles for these 32 columns, four k steps of each half.
 // Also issues `ahead` L2 prefetches from *pf, up to end, between its k steps.
-template <int MB>
+template <int MB, int L>
 inline void qgroup(int K, int N, int n, int m, int g, const uint16_t* A,
                    size_t aplane, const uint16_t* tiles, const float* S,
                    const float* bias, float* c, size_t ldc, const char*& pf,
@@ -273,7 +275,7 @@ inline void qgroup(int K, int N, int n, int m, int g, const uint16_t* A,
     for (int i = 0; i < ahead && pf < end; ++i, pf += 64) _mm_prefetch(pf, _MM_HINT_T1);
     _tile_loadd(6, b0 + (k & 127) * 16, 64);
     _tile_loadd(7, b1 + (k & 127) * 16, 64);
-    for (int l = 0; l < 3; ++l) {
+    for (int l = 0; l < L; ++l) {
       const uint16_t* a = A + l * aplane + (size_t)m * K + (size_t)k * 16;
       _tile_loadd(4, a, 64);
       if (MB == 2) _tile_loadd(5, a + 16 * (size_t)K, 64);
@@ -319,11 +321,11 @@ inline void qgroup(int K, int N, int n, int m, int g, const uint16_t* A,
 // one 128-wide group exactly up to FP32 accumulation, then each column's sum is
 // scaled by its FP32 scale and added to C. S: FP32 [K/128][N].
 // For each row block and group, the activation tiles stay in L1 while the columns
-// of an nc-wide chunk pass over them.
-extern "C" int amx_gemm_q(int Mp, int N, int K, const uint16_t* A,
-                           const uint16_t* B, const float* S, const float* bias,
-                           float* C, int nc) {
-  if (Mp % 16 || N % 32 || K % 128 || nc % 32 || nc < 32) return 0;
+// of an nc-wide chunk pass over them. A holds `limbs` planes, three for FP32-level
+// accuracy or two for a 16-bit significand.
+template <int L>
+int gemm_q(int Mp, int N, int K, const uint16_t* A, const uint16_t* B, const float* S,
+           const float* bias, float* C, int nc) {
   configure();
   const size_t aplane = (size_t)Mp * K;
   for (int n0 = 0; n0 < N; n0 += nc) {
@@ -342,16 +344,27 @@ extern "C" int amx_gemm_q(int Mp, int N, int K, const uint16_t* A,
     for (; m + 32 <= Mp; m += 32)
       for (int g = 0; g < K / 128; ++g)
         for (int n = n0; n < n1; n += 32)
-          qgroup<2>(K, N, n, m, g, A, aplane, chunk + g * gsize + (size_t)(n - n0) * 128,
-                    S, bias, C + (size_t)m * N + n, N, pf, end, ahead);
+          qgroup<2, L>(K, N, n, m, g, A, aplane,
+                       chunk + g * gsize + (size_t)(n - n0) * 128, S, bias,
+                       C + (size_t)m * N + n, N, pf, end, ahead);
     if (m < Mp)
       for (int g = 0; g < K / 128; ++g)
         for (int n = n0; n < n1; n += 32)
-          qgroup<1>(K, N, n, m, g, A, aplane, chunk + g * gsize + (size_t)(n - n0) * 128,
-                    S, bias, C + (size_t)m * N + n, N, pf, end, ahead);
+          qgroup<1, L>(K, N, n, m, g, A, aplane,
+                       chunk + g * gsize + (size_t)(n - n0) * 128, S, bias,
+                       C + (size_t)m * N + n, N, pf, end, ahead);
   }
   _tile_release();
   return 1;
+}
+
+extern "C" int amx_gemm_q(int Mp, int N, int K, const uint16_t* A,
+                           const uint16_t* B, const float* S, const float* bias,
+                           float* C, int nc, int limbs) {
+  if (Mp % 16 || N % 32 || K % 128 || nc % 32 || nc < 32) return 0;
+  if (limbs == 3) return gemm_q<3>(Mp, N, K, A, B, S, bias, C, nc);
+  if (limbs == 2) return gemm_q<2>(Mp, N, K, A, B, S, bias, C, nc);
+  return 0;
 }
 
 // The SwiGLU feed-forward's first product, written straight into the limbs of the
@@ -359,12 +372,13 @@ extern "C" int amx_gemm_q(int Mp, int N, int K, const uint16_t* A,
 // blocks if `rotate`, and zero for rows M to Mp, as amx_prep_ex mode 2 makes them.
 // B, S and bias hold the gate and up columns interleaved in 16-column blocks (gate
 // block i at columns 32i, up block i at 32i + 16), so N is twice the SwiGLU width
-// W and out holds three planes of Mp x W. Each 32-row block of an nc-wide chunk
-// sums its groups in a local buffer instead of in an Mp x N output.
-extern "C" int amx_gemm_q_swiglu(int M, int Mp, int N, int K, const uint16_t* A,
-                                 const uint16_t* B, const float* S, const float* bias,
-                                 int rotate, uint16_t* out, int nc) {
-  if (Mp % 16 || Mp < M || N % 256 || K % 128 || nc % 256 || nc < 256) return 0;
+// W and out holds `out_limbs` planes of Mp x W. Each 32-row block of an nc-wide
+// chunk sums its groups in a local buffer instead of in an Mp x N output. A holds
+// L limbs, as for amx_gemm_q.
+template <int L>
+int gemm_q_swiglu(int M, int Mp, int N, int K, const uint16_t* A, const uint16_t* B,
+                  const float* S, const float* bias, int rotate, uint16_t* out, int nc,
+                  int out_limbs) {
   configure();
   const int W = N / 2;
   const size_t aplane = (size_t)Mp * K, oplane = (size_t)Mp * W;
@@ -391,11 +405,11 @@ extern "C" int amx_gemm_q_swiglu(int M, int Mp, int N, int K, const uint16_t* A,
         for (int n = n0; n < n1; n += 32) {
           const uint16_t* tiles = chunk + g * gsize + (size_t)(n - n0) * 128;
           if (rows == 32)
-            qgroup<2>(K, N, n, m, g, A, aplane, tiles, S, bias, acc + (n - n0), nc, pf,
-                      end, ahead);
+            qgroup<2, L>(K, N, n, m, g, A, aplane, tiles, S, bias, acc + (n - n0), nc,
+                         pf, end, ahead);
           else
-            qgroup<1>(K, N, n, m, g, A, aplane, tiles, S, bias, acc + (n - n0), nc, pf,
-                      end, ahead);
+            qgroup<1, L>(K, N, n, m, g, A, aplane, tiles, S, bias, acc + (n - n0), nc,
+                         pf, end, ahead);
         }
       for (int r = 0; r < rows; ++r) {
         const int row = m + r;
@@ -411,7 +425,7 @@ extern "C" int amx_gemm_q_swiglu(int M, int Mp, int N, int K, const uint16_t* A,
           if (rotate && row < M) skim::rotate128(v);
           for (int j = 0; j < 8; ++j) {
             const int kk = (n0 / 32 + p0 + j) * 16;
-            limbs_out(v[j], 3, oplane, o + (size_t)(kk / 32) * 512 + (kk % 32));
+            limbs_out(v[j], out_limbs, oplane, o + (size_t)(kk / 32) * 512 + (kk % 32));
           }
         }
       }
@@ -419,6 +433,20 @@ extern "C" int amx_gemm_q_swiglu(int M, int Mp, int N, int K, const uint16_t* A,
   }
   _tile_release();
   return 1;
+}
+
+extern "C" int amx_gemm_q_swiglu(int M, int Mp, int N, int K, const uint16_t* A,
+                                 const uint16_t* B, const float* S, const float* bias,
+                                 int rotate, uint16_t* out, int nc, int limbs,
+                                 int out_limbs) {
+  if (Mp % 16 || Mp < M || N % 256 || K % 128 || nc % 256 || nc < 256 || out_limbs < 1 ||
+      out_limbs > 3)
+    return 0;
+  if (limbs == 3)
+    return gemm_q_swiglu<3>(M, Mp, N, K, A, B, S, bias, rotate, out, nc, out_limbs);
+  if (limbs == 2)
+    return gemm_q_swiglu<2>(M, Mp, N, K, A, B, S, bias, rotate, out, nc, out_limbs);
+  return 0;
 }
 
 // Decoder products for up to 32 rows on AMX 8-bit tiles, from the 4-bit weights as
@@ -568,11 +596,11 @@ extern "C" int q4_amx8(int M, int N, int K, const float* x, long ldx, int rotate
 // Limbs of the rows of a time convolution, read in place: row m = b * T + t takes
 // `taps` segments of C values, segment j at x + (b * Tpad + t) * C + j * seg, so
 // input k = j * C + c. x holds each batch item's frames with their zero padding
-// (Tpad frames apart). Rows M to Mp are zero. Three limbs, as amx_prep.
+// (Tpad frames apart). Rows M to Mp are zero. `limbs` planes, as amx_prep.
 extern "C" int amx_prep_taps(int M, int Mp, int C, int taps, long seg, int T, int Tpad,
-                             const float* x, uint16_t* out) {
+                             int limbs, const float* x, uint16_t* out) {
   const int K = C * taps;
-  if (Mp % 16 || Mp < M || C % 32 || taps < 1 || T < 1) return 0;
+  if (Mp % 16 || Mp < M || C % 32 || taps < 1 || T < 1 || limbs < 1 || limbs > 3) return 0;
   const size_t plane = (size_t)Mp * K;
   for (int m = 0; m < Mp; ++m) {
     const size_t row = (size_t)(m / 16) * 16 * K + (size_t)(m % 16) * 32;
@@ -581,7 +609,7 @@ extern "C" int amx_prep_taps(int M, int Mp, int C, int taps, long seg, int T, in
       for (int c = 0; c < C; c += 16) {
         const int k = j * C + c;
         const __m512 v = src ? _mm512_loadu_ps(src + j * seg + c) : _mm512_setzero_ps();
-        limbs_out(v, 3, plane, out + row + (size_t)(k / 32) * 512 + (k % 32));
+        limbs_out(v, limbs, plane, out + row + (size_t)(k / 32) * 512 + (k % 32));
       }
   }
   return 1;

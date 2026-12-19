@@ -8,13 +8,28 @@ from .assets import MODEL_ID
 
 
 class SkimBatch:
-    """Use as a context manager. Pass up to 256 short recordings per call."""
+    """Use as a context manager. Pass up to 256 short recordings per call.
+
+    reduced_precision: CPU only, off by default. Where the CPU has AMX, the encoder's
+    matrix products, and the decoder's over its prompt and the encoder frames, keep a
+    16-bit significand of each activation instead of FP32's 24 bits. This is faster,
+    but results no longer track FP32 arithmetic, and a near tie between two words can
+    resolve differently.
+    """
 
     def __init__(
-        self, device="cpu", *, model_id=MODEL_ID, cache_dir=None, local_files_only=False
+        self,
+        device="cpu",
+        *,
+        model_id=MODEL_ID,
+        cache_dir=None,
+        local_files_only=False,
+        reduced_precision=False,
     ):
         if device not in ("cpu", "t4"):
             raise ValueError("Use cpu or t4")
+        if reduced_precision and device != "cpu":
+            raise ValueError("reduced_precision applies to the CPU queue only")
         self.device = device
         self._lock = Lock()
         self._closed = False
@@ -46,6 +61,10 @@ class SkimBatch:
             from ._cpu import fold, QueueCPU
 
             self._model = fold(engine.model)
+            if reduced_precision:
+                from ._amx import reduce_precision
+
+                reduce_precision(self._model)
             self._pool = QueueCPU(self._model, self._processor)
         else:
             self._gpu = torch.cuda.current_device()

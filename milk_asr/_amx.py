@@ -9,6 +9,10 @@ from an FP32 matrix product only by rounding order.
 Weights without that form, such as the BF16 alignment heads, use BF16 parts of the
 weight instead: one part if exact, else two, keeping the five largest of the six
 limb and part products. The omitted term is below FP32 rounding.
+
+`reduce_precision` is an opt-in trade of that accuracy for speed: products whose
+weights are stored as single BF16 values drop the third limb, keeping a 16-bit
+significand of each activation and a third fewer tile products.
 """
 
 import ctypes as ct
@@ -79,16 +83,18 @@ def kernel():
     lib.amx_prep.argtypes = [ct.c_int] * 3 + [ct.c_long] + [ct.c_int] * 2 + [ct.c_void_p] * 2
     lib.amx_prep.restype = ct.c_int
     lib.amx_prep_ex.argtypes = (
-        [ct.c_int] * 3 + [ct.c_long] + [ct.c_int] * 2 + [ct.c_void_p] * 2 + [ct.c_float, ct.c_void_p]
+        [ct.c_int] * 3 + [ct.c_long] + [ct.c_int] * 3 + [ct.c_void_p] * 2 + [ct.c_float, ct.c_void_p]
     )
     lib.amx_prep_ex.restype = ct.c_int
     lib.amx_gemm.argtypes = (
         [ct.c_int] * 3 + [ct.c_void_p] * 2 + [ct.c_int] + [ct.c_void_p] * 3 + [ct.c_int] * 2
     )
     lib.amx_gemm.restype = ct.c_int
-    lib.amx_gemm_q.argtypes = [ct.c_int] * 3 + [ct.c_void_p] * 5 + [ct.c_int]
+    lib.amx_gemm_q.argtypes = [ct.c_int] * 3 + [ct.c_void_p] * 5 + [ct.c_int] * 2
     lib.amx_gemm_q.restype = ct.c_int
-    lib.amx_gemm_q_swiglu.argtypes = [ct.c_int] * 4 + [ct.c_void_p] * 4 + [ct.c_int, ct.c_void_p, ct.c_int]
+    lib.amx_gemm_q_swiglu.argtypes = (
+        [ct.c_int] * 4 + [ct.c_void_p] * 4 + [ct.c_int, ct.c_void_p] + [ct.c_int] * 3
+    )
     lib.amx_gemm_q_swiglu.restype = ct.c_int
     lib.sub_front.argtypes = [ct.c_int] * 4 + [ct.c_void_p] * 8
     lib.sub_depthwise.argtypes = [ct.c_int] * 4 + [ct.c_void_p] * 5
@@ -98,7 +104,7 @@ def kernel():
     lib.block_conv.restype = ct.c_int
     lib.q4_amx8.argtypes = [ct.c_int] * 3 + [ct.c_void_p, ct.c_long, ct.c_int] + [ct.c_void_p] * 4
     lib.q4_amx8.restype = ct.c_int
-    lib.amx_prep_taps.argtypes = [ct.c_int] * 4 + [ct.c_long] + [ct.c_int] * 2 + [ct.c_void_p] * 2
+    lib.amx_prep_taps.argtypes = [ct.c_int] * 4 + [ct.c_long] + [ct.c_int] * 3 + [ct.c_void_p] * 2
     lib.amx_prep_taps.restype = ct.c_int
     lib.head_norm.argtypes = [ct.c_int] * 3 + [ct.c_void_p] * 4 + [ct.c_float, ct.c_int, ct.c_void_p]
     lib.head_norm.restype = ct.c_int
@@ -180,6 +186,8 @@ class AmxLinear(torch.nn.Module):
             raise ValueError("Unsupported input width")
         weight = weight.float()
         self.in_features, self.out_features = k, n
+        # Activation limbs per product: 3, or 2 after reduce_precision.
+        self.limbs = 3
         self.padded = -(-n // 32) * 32
         pad = self.padded - n
         self.bias = None
@@ -241,17 +249,17 @@ class AmxLinear(torch.nn.Module):
             rows = rows.float().contiguous()
         m = rows.shape[0]
         mp = -(-m // 16) * 16
-        limbs = scratch(3 * mp * k)
+        limbs = scratch(self.limbs * mp * k)
         if self.mode:
             ok = self.lib.amx_prep_ex(
-                m, mp, k, rows.stride(0), int(self.hadamard > 1), self.mode,
+                m, mp, k, rows.stride(0), int(self.hadamard > 1), self.mode, self.limbs,
                 rows.data_ptr(),
                 self.norm_weight.data_ptr() if self.norm_weight is not None else None,
                 self.eps, limbs.data_ptr(),
             )
         else:
             ok = self.lib.amx_prep(
-                m, mp, k, rows.stride(0), int(self.hadamard > 1), 3,
+                m, mp, k, rows.stride(0), int(self.hadamard > 1), self.limbs,
                 rows.data_ptr(), limbs.data_ptr(),
             )
         if not ok:
@@ -267,9 +275,11 @@ class AmxLinear(torch.nn.Module):
         if self.scales is not None:
             ok = self.lib.amx_gemm_q(
                 mp, self.padded, k, limbs.data_ptr(), self.packed.data_ptr(),
-                self.scales.data_ptr(), bias, out.data_ptr(), self.nc,
+                self.scales.data_ptr(), bias, out.data_ptr(), self.nc, self.limbs,
             )
         else:
+            if self.limbs != 3:
+                raise RuntimeError("BF16 weight parts need three activation limbs")
             ok = self.lib.amx_gemm(
                 mp, self.padded, k, limbs.data_ptr(), self.packed.data_ptr(),
                 len(self.pairs) // 2, self.pairs.data_ptr(), bias, out.data_ptr(),
@@ -349,10 +359,10 @@ class TapConv(torch.nn.Module):
         b, c = padded.shape[0], self.channels
         m = b * frames
         mp = -(-m // 16) * 16
-        limbs = scratch(3 * mp * c * self.taps)
+        limbs = scratch(self.linear.limbs * mp * c * self.taps)
         if not self.linear.lib.amx_prep_taps(
             m, mp, c, self.taps, self.dilation * c, frames, padded.shape[1],
-            padded.data_ptr(), limbs.data_ptr(),
+            self.linear.limbs, padded.data_ptr(), limbs.data_ptr(),
         ):
             raise RuntimeError("AMX kernel rejected its inputs")
         return self.linear.product(limbs, m, mp, (b, frames))
@@ -455,6 +465,22 @@ class BoundaryHead(torch.nn.Module):
         return self.classifier(x.transpose(1, 2)).transpose(1, 2)
 
 
+def reduce_precision(model):
+    """Run AMX products with single-part weights on two activation limbs.
+
+    Opt-in. Each activation keeps a 16-bit significand instead of FP32's 24 bits, so
+    results no longer track an FP32 product, in exchange for a third fewer tile
+    products. Products with two-part BF16 weights keep three limbs. Returns the
+    number of products changed.
+    """
+    changed = 0
+    for module in model.modules():
+        if isinstance(module, AmxLinear) and module.scales is not None:
+            module.limbs = 2
+            changed += 1
+    return changed
+
+
 def exact(layer):
     """Exact FP32 weight of a packed release layer, before its input rotation."""
     return layer.dequantize(torch.float32)
@@ -500,11 +526,12 @@ class FeedForward(torch.nn.Module):
         if self.direct:
             up = self.gate_up
             limbs, m, mp, shape = up.split(x)
-            mid = scratch(3 * mp * self.width, 1)
+            mid = scratch(self.down.limbs * mp * self.width, 1)
             ok = up.lib.amx_gemm_q_swiglu(
                 m, mp, up.padded, up.in_features, limbs.data_ptr(), up.packed.data_ptr(),
                 up.scales.data_ptr(), up.bias.data_ptr() if up.bias is not None else None,
-                int(self.down.hadamard > 1), mid.data_ptr(), up.nc,
+                int(self.down.hadamard > 1), mid.data_ptr(), up.nc, up.limbs,
+                self.down.limbs,
             )
             if not ok:
                 raise RuntimeError("AMX kernel rejected its inputs")

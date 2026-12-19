@@ -9,6 +9,8 @@ class BatchTest(unittest.TestCase):
         self.assertEqual(__version__, "0.5.4")
         with self.assertRaises(ValueError):
             SkimBatch("cuda")
+        with self.assertRaisesRegex(ValueError, "CPU"):
+            SkimBatch("t4", reduced_precision=True)
 
     @patch("torch.cuda.is_available", return_value=False)
     def test_missing_gpu(self, _):
@@ -41,3 +43,17 @@ class BatchTest(unittest.TestCase):
         pool.return_value.__exit__.assert_called_once()
         with self.assertRaises(RuntimeError):
             model.transcribe([audio])
+
+    @patch("milk_asr.batch.sys.platform", "linux")
+    @patch("milk_asr.batch.active_count", return_value=1)
+    @patch("torch.cuda.is_initialized", return_value=False)
+    @patch("torch.set_num_threads")
+    @patch("milk_asr.batch.Skim")
+    @patch("milk_asr._amx.reduce_precision")
+    @patch("milk_asr._cpu.fold")
+    @patch("milk_asr._cpu.QueueCPU")
+    def test_reduced_precision(self, pool, fold, reduce, *_):
+        with SkimBatch():
+            reduce.assert_not_called()
+        with SkimBatch(reduced_precision=True):
+            reduce.assert_called_once_with(fold.return_value)
