@@ -384,9 +384,12 @@ int gemm_q_swiglu(int M, int Mp, int N, int K, const uint16_t* A, const uint16_t
   const size_t aplane = (size_t)Mp * K, oplane = (size_t)Mp * W;
   static thread_local float* acc = nullptr;
   static thread_local int acc_cols = 0;
+  // Rows one cache line longer than the chunk: with rows of exactly nc floats, the
+  // rows of a 32 x 32 block share a few L1 sets and its epilogue misses.
+  const int lda = nc + 16;
   if (acc_cols < nc) {
     free(acc);
-    acc = static_cast<float*>(aligned_alloc(64, (size_t)32 * nc * sizeof(float)));
+    acc = static_cast<float*>(aligned_alloc(64, (size_t)32 * lda * sizeof(float)));
     acc_cols = acc ? nc : 0;
     if (!acc) return 0;
   }
@@ -405,15 +408,15 @@ int gemm_q_swiglu(int M, int Mp, int N, int K, const uint16_t* A, const uint16_t
         for (int n = n0; n < n1; n += 32) {
           const uint16_t* tiles = chunk + g * gsize + (size_t)(n - n0) * 128;
           if (rows == 32)
-            qgroup<2, L>(K, N, n, m, g, A, aplane, tiles, S, bias, acc + (n - n0), nc,
+            qgroup<2, L>(K, N, n, m, g, A, aplane, tiles, S, bias, acc + (n - n0), lda,
                          pf, end, ahead);
           else
-            qgroup<1, L>(K, N, n, m, g, A, aplane, tiles, S, bias, acc + (n - n0), nc,
+            qgroup<1, L>(K, N, n, m, g, A, aplane, tiles, S, bias, acc + (n - n0), lda,
                          pf, end, ahead);
         }
       for (int r = 0; r < rows; ++r) {
         const int row = m + r;
-        const float* a = acc + (size_t)r * nc;
+        const float* a = acc + (size_t)r * lda;
         uint16_t* o = out + (size_t)(row / 16) * 16 * W + (size_t)(row % 16) * 32;
         // 128 SwiGLU columns come from 8 interleaved column pairs.
         for (int p0 = 0; p0 < (n1 - n0) / 32; p0 += 8) {
