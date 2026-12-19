@@ -1,4 +1,5 @@
 """Triton kernels for the Skim T4 decoder (no tensor-core dots, so they also run on sm_75)."""
+import os
 import torch
 import triton
 import triton.language as tl
@@ -140,13 +141,16 @@ def _attn_cross(cq_ptr, cqn_ptr, kv_ptr, off_ptr, len_ptr, o_ptr, s_t, k_off, v_
     tl.store(o_ptr + b * NH * D + h * D + d, (acc / l_i).to(tl.float16))
 
 
+XBS, XW = int(os.environ.get("SKIM_XBS", "32")), int(os.environ.get("SKIM_XW", "2"))
+
+
 def attn_cross(cq, cqn, kv, layer, off, ln, o, eps, scale, nh, d):
     """kv [N, L, 2, nh, d] packed (K already normed). off/ln [B] int32."""
     B = cq.shape[0]
     s_t = kv.stride(0)
     k_off = layer * 2 * nh * d
     _attn_cross[(B, nh)](cq, cqn, kv, off, ln, o, s_t, k_off, k_off + nh * d, eps, scale,
-                         NH=nh, D=d, BS=32, num_warps=2)
+                         NH=nh, D=d, BS=XBS, num_warps=XW)
 
 
 @triton.jit

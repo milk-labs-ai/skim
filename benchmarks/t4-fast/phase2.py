@@ -1,14 +1,15 @@
 """python phase2.py MODULE [passes]: per-phase times of a fast module (SKIM_PROFILE=1 adds syncs)."""
 import os, sys, time
 os.environ["SKIM_PROFILE"] = "1"
-sys.path.insert(0, "/tmp/w"); sys.path.insert(0, "/tmp/w/fast")
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE); sys.path.insert(0, os.path.join(HERE, "fast"))
 import torch
 torch.set_num_threads(3)
-from bench import load_data
+from bench import MODEL, load_data
 mod = __import__(sys.argv[1])
 n = int(sys.argv[2]) if len(sys.argv) > 2 else 3
 xs = [x for _, x, _ in load_data()]
-m = mod.load("/tmp/w/model")
+m = mod.load(MODEL)
 for ts in (True, False):
     m.transcribe(xs, timestamps=ts)
 mod.TIMES.clear()

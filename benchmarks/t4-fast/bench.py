@@ -1,8 +1,11 @@
-"""Benchmark harness: python bench.py IMPL [passes] [--profile]. IMPL is old or a module name under /tmp/w/fast."""
+"""Benchmark harness: python bench.py IMPL [passes] [--profile]. IMPL is old (SkimBatch) or a module under fast/."""
 import os, sys, time, json, hashlib, statistics
-BENCH = "/tmp/w/skim/benchmarks/skim-054"
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(HERE, "fast"))
+MODEL = os.environ.get("SKIM_MODEL", "/tmp/w/model")  # local copy of milk-labs/skim-0.5_cohere-transcribe-2.0-nano
+BENCH = os.environ.get("SKIM_BENCH", os.path.join(HERE, "..", "skim-054"))
+REF = os.environ.get("SKIM_REF", os.path.join(HERE, "ref_old.json"))  # written by `python bench.py old`
 sys.path.insert(0, BENCH)
-sys.path.insert(0, "/tmp/w/fast")
 import torch
 torch.set_num_threads(4)
 torch.set_num_interop_threads(1)
@@ -53,10 +56,10 @@ def main():
     t0 = time.perf_counter()
     if impl == "old":
         from milk_asr import SkimBatch
-        model = SkimBatch("t4", model_id="/tmp/w/model", local_files_only=True)
+        model = SkimBatch("t4", model_id=MODEL, local_files_only=True)
     else:
         mod = __import__(impl)
-        model = mod.load("/tmp/w/model")
+        model = mod.load(MODEL)
     print("LOAD", time.perf_counter() - t0, flush=True)
     for mode in modes:
         t0 = time.perf_counter()
@@ -64,8 +67,8 @@ def main():
         torch.cuda.synchronize()
         print("WARM", mode, time.perf_counter() - t0, flush=True)
     ref = None
-    if os.path.exists("/tmp/w/ref_old.json"):
-        ref = json.load(open("/tmp/w/ref_old.json"))
+    if os.path.exists(REF):
+        ref = json.load(open(REF))
     if profile:
         from torch.profiler import profile as prof, ProfilerActivity
         with prof(activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA]) as p:
@@ -92,7 +95,7 @@ def main():
                 line += " vs_old(textdiff,routediff,mean_ts_dev,max_ts_dev,exact,n)=" + str(compare(rows, ref))
             print(line, flush=True)
             if impl == "old" and mode and ref is None:
-                json.dump(rows, open("/tmp/w/ref_old.json", "w"))
+                json.dump(rows, open(REF, "w"))
                 ref = rows
     for mode, ts in times.items():
         med = statistics.median(ts)

@@ -40,7 +40,7 @@ struct I8Gemm {
       int8_t, cutlass::layout::ColumnMajor, cutlass::ComplexTransform::kNone, 16,
       float, cutlass::layout::RowMajor, 4, int32_t, float, cutlass::arch::OpClassTensorOp, cutlass::arch::Sm75,
       TileShape, WarpShape, cutlass::gemm::GemmShape<8, 8, 16>, EVTD,
-      cutlass::gemm::threadblock::ThreadblockSwizzleStreamK, Stages, cutlass::arch::OpMultiplyAddSaturate,
+      cutlass::gemm::threadblock::GemmIdentityThreadblockSwizzle<8>, Stages, cutlass::arch::OpMultiplyAddSaturate,
       1>::GemmKernel;
   using Op = cutlass::gemm::device::GemmUniversalAdapter<Kernel>;
 
@@ -62,7 +62,7 @@ struct I8Gemm {
       }
     }();
     typename EVTD::Arguments epi{top, {Dp, sd}};
-    typename Op::Arguments args{cutlass::gemm::GemmUniversalMode::kGemmSplitKParallel,
+    typename Op::Arguments args{cutlass::gemm::GemmUniversalMode::kGemm,
                                 {M, N, K}, 1, epi, A, B, nullptr, nullptr, 0, 0, 0, 0,
                                 (int64_t)K, (int64_t)K, (int64_t)N, (int64_t)N};
     Op op;
@@ -77,6 +77,11 @@ using T128 = cutlass::gemm::GemmShape<128, 128, 64>;
 using T256 = cutlass::gemm::GemmShape<128, 256, 64>;
 using W64 = cutlass::gemm::GemmShape<64, 64, 64>;
 
+using T64 = cutlass::gemm::GemmShape<64, 64, 64>;
+using W32 = cutlass::gemm::GemmShape<32, 32, 64>;
+using T6432 = cutlass::gemm::GemmShape<64, 32, 64>;
+using T3232 = cutlass::gemm::GemmShape<32, 32, 64>;
+
 extern "C" int i8_gemm(int cfg, int residual, int M, int N, int K, const void *A, const void *B, const float *sa,
                        const float *sb, const void *bias, void *D, void *ws, size_t ws_size, void *stream) {
   auto st = (cudaStream_t)stream;
@@ -84,6 +89,18 @@ extern "C" int i8_gemm(int cfg, int residual, int M, int N, int K, const void *A
   auto b = (const int8_t *)B;
   auto bi = (const half_t *)bias;
   auto d = (half_t *)D;
+  if (cfg == 2) {  // small M (decoder steps)
+    return residual ? I8Gemm<T64, W32, 2, true>::run(M, N, K, a, b, sa, sb, bi, d, ws, ws_size, st)
+                    : I8Gemm<T64, W32, 2, false>::run(M, N, K, a, b, sa, sb, bi, d, ws, ws_size, st);
+  }
+  if (cfg == 3) {
+    return residual ? I8Gemm<T6432, W32, 2, true>::run(M, N, K, a, b, sa, sb, bi, d, ws, ws_size, st)
+                    : I8Gemm<T6432, W32, 2, false>::run(M, N, K, a, b, sa, sb, bi, d, ws, ws_size, st);
+  }
+  if (cfg == 4) {
+    return residual ? I8Gemm<T3232, W32, 2, true>::run(M, N, K, a, b, sa, sb, bi, d, ws, ws_size, st)
+                    : I8Gemm<T3232, W32, 2, false>::run(M, N, K, a, b, sa, sb, bi, d, ws, ws_size, st);
+  }
   if (cfg == 0) {
     return residual ? I8Gemm<T128, W64, 2, true>::run(M, N, K, a, b, sa, sb, bi, d, ws, ws_size, st)
                     : I8Gemm<T128, W64, 2, false>::run(M, N, K, a, b, sa, sb, bi, d, ws, ws_size, st);

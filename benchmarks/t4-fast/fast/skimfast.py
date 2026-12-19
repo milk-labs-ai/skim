@@ -225,11 +225,20 @@ class Encoder:
             Hm = (Hm / Hm.shape[0] ** 0.5).to(DEV)
             rot = os.environ.get("SKIM_FQ_ROT") == "1"
             r = lambda w: (w.view(w.shape[0], -1, 128) @ Hm).view(w.shape) if rot else w
+            w4 = set(os.environ.get("SKIM_FQ_W4", "").split(","))  # weights quantized to 4 bits
+            wg = int(os.environ.get("SKIM_FQ_WG", "0"))  # 4-bit weight group size along K (0: per channel)
             for L in self.layers:
                 for nm in ("f1_wgu", "f1_wd", "wqkv", "wo", "wp1", "wp2", "f2_wgu", "f2_wd"):
                     w = r(getattr(L, nm).float())
-                    sc = w.abs().amax(1, keepdim=True) / 127
-                    setattr(L, nm, r(torch.round(w / sc).clamp(-127, 127) * sc).to(HALF))
+                    wq = 7 if nm.split("_")[-1] in w4 else 127
+                    if wq == 7 and wg:
+                        wv = w.view(w.shape[0], -1, wg)
+                        sc = wv.abs().amax(-1, keepdim=True) / wq
+                        w = (torch.round(wv / sc).clamp(-wq, wq) * sc).view(w.shape)
+                        setattr(L, nm, r(w).to(HALF))
+                        continue
+                    sc = w.abs().amax(1, keepdim=True) / wq
+                    setattr(L, nm, r(torch.round(w / sc).clamp(-wq, wq) * sc).to(HALF))
 
     def subsample(self, feats, fmask):
         """feats [B, T0, 128] fp16 (zero past each clip). Returns pre-activation [B * T8, Fq * C] and T8."""
@@ -358,6 +367,27 @@ class Decoder:
             L.wd = h16(lin(mlp.down_proj)[0])
             self.layers.append(L)
         self.wkvx = h16(torch.cat(kvx))  # [n_layers * 2 * dm, enc_dim]
+        self.dfq = os.environ.get("SKIM_DFQ") == "1"
+        if self.dfq:
+            Hm = torch.ones(1, 1)
+            while Hm.shape[0] < 128:
+                Hm = torch.cat([torch.cat([Hm, Hm], 1), torch.cat([Hm, -Hm], 1)], 0)
+            self.Hm = (Hm / Hm.shape[0] ** 0.5).to(DEV)
+            skip = set(os.environ.get("SKIM_DFQ_SKIP", "").split(","))
+            self.dskip = skip
+
+            def qw(w):
+                wf = w.float()
+                wr = (wf.view(wf.shape[0], -1, 128) @ self.Hm).view(wf.shape)
+                sc = wr.abs().amax(1, keepdim=True).clamp(min=1e-12) / 127
+                wr = torch.round(wr / sc).clamp(-127, 127) * sc
+                return (wr.view(wf.shape[0], -1, 128) @ self.Hm).view(wf.shape).to(HALF).contiguous()
+            for L in self.layers:
+                for nm in ("wqkv", "wo", "wcq", "wco", "wgu", "wd"):
+                    if nm not in skip:
+                        setattr(L, nm, qw(getattr(L, nm)))
+            if "lm" not in skip:
+                self.lm = qw(self.lm)
         self.P = len(prompt)
         self.limit = 448
         self.smax = self.P + self.limit
@@ -403,6 +433,15 @@ class Decoder:
         self.max_rows = R
         self.graphs = {}
 
+    def _fq(self, a, nm):
+        if not self.dfq or nm in self.dskip:
+            return a
+        v = a.float()
+        v = (v.view(v.shape[0], -1, 128) @ self.Hm).view(v.shape)
+        sc = v.abs().amax(-1, keepdim=True).clamp(min=1e-8) / 127
+        v = torch.round(v / sc).clamp(-127, 127) * sc
+        return (v.view(v.shape[0], -1, 128) @ self.Hm).view(v.shape).to(HALF)
+
     # ---- one decode step over rows [:B]; force=True feeds the next prompt token instead of choosing one
     def _step(self, B, force, beam=False):
         eps, nh, nkv, hd = self.eps, self.nh, self.nkv, self.hd
@@ -410,26 +449,26 @@ class Decoder:
         x, h, y = self.x[:B], self.h[:B], self.y[:B]
         for i, L in enumerate(self.layers):
             kern.add_rms(x, None if i == 0 else y, h, eps)
-            torch.mm(h, L.wqkv.t(), out=self.qkv[:B])
+            torch.mm(self._fq(h, 'wqkv'), L.wqkv.t(), out=self.qkv[:B])
             kern.qkv_post(self.qkv[:B], L.qn, L.kn, self.cos, self.sin, self.pos, self.q[:B], self.kc[i][:B],
                           self.vc[i][:B], eps, nh, nkv, hd)
             kern.attn_self(self.q[:B], self.kc[i][:B], self.vc[i][:B], self.pos, self.o[:B], nh, nkv, hd, scale)
-            torch.mm(self.o[:B], L.wo.t(), out=y)
+            torch.mm(self._fq(self.o[:B], 'wo'), L.wo.t(), out=y)
             kern.add_rms(x, y, h, eps)
-            torch.mm(h, L.wcq.t(), out=self.cq[:B])
+            torch.mm(self._fq(h, 'wcq'), L.wcq.t(), out=self.cq[:B])
             kern.attn_cross(self.cq[:B], L.cqn, self.kv, i, self.off[:B], self.ln[:B], self.o[:B], eps, scale, nh, hd)
-            torch.mm(self.o[:B], L.wco.t(), out=y)
+            torch.mm(self._fq(self.o[:B], 'wco'), L.wco.t(), out=y)
             kern.add_rms(x, y, h, eps)
-            torch.mm(h, L.wgu.t(), out=self.gu[:B])
+            torch.mm(self._fq(h, 'wgu'), L.wgu.t(), out=self.gu[:B])
             kern.swiglu(self.gu[:B], self.a[:B])
-            torch.mm(self.a[:B], L.wd.t(), out=y)
+            torch.mm(self._fq(self.a[:B], 'wd'), L.wd.t(), out=y)
         kern.add_rms(x, y, h, eps)
         if force:
             kern.force_emb(self.prompt, self.pos, self.emb, x)
         elif beam:
             self._beam_head(B)
         else:
-            torch.mm(h, self.lm.t(), out=self.z[:B])
+            torch.mm(self._fq(h, 'lm'), self.lm.t(), out=self.z[:B])
             kern.greedy_head(self.z[:B], self.act[:B], self.tot[:B], self.cnt[:B], self.toks[:B], self.pos, self.P,
                              self.emb, x, self.pad, self.eos)
         self.pos.add_(1)
@@ -462,7 +501,7 @@ class Decoder:
         nb = B // K
         h = self.h[:B]
         z = self.z[:B]
-        torch.mm(h, self.lm.t(), out=z)
+        torch.mm(self._fq(h, 'lm'), self.lm.t(), out=z)
         lp = torch.log_softmax(z.float(), -1).view(nb, K, V) + self.rsc[:nb, :, None]
         tv, ti = lp.view(nb, K * V).topk(2 * K)
         tb = ti // V
