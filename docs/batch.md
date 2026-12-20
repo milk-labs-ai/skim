@@ -5,7 +5,7 @@ The wheel includes `SkimBatch` for offline English verbatim transcription. It lo
 ```bash
 # CPU. For a Tesla T4, replace /cpu with /cu128 and install g++.
 python -m pip install torch==2.11.0 torchaudio==2.11.0 --index-url https://download.pytorch.org/whl/cpu
-python -m pip install "https://github.com/milk-labs-ai/skim/releases/download/v0.5.5/milk_asr-0.5.5-py3-none-any.whl#sha256=961d8526b1edff7e5a9ae8032a2cf5f5cf635c2f9a654ab7bb9c14512c2046e9"
+python -m pip install "https://github.com/milk-labs-ai/skim/releases/download/v0.5.5/milk_asr-0.5.5-py3-none-any.whl#sha256=4663ccd81019094b9f9c3795fb8b54111339b5d7243c0929039f94af4748ea14"
 export OPENBLAS_NUM_THREADS=1 TOKENIZERS_PARALLELISM=false
 ```
 
