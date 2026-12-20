@@ -1,4 +1,4 @@
-# Skim 0.5.4 batch transcription
+# Skim 0.5.5 batch transcription
 
 The wheel includes `SkimBatch` for offline English verbatim transcription. It loads the same pinned model data as `Skim`. Use a fresh Python 3.12 environment on Linux. Install the matching PyTorch build first.
 

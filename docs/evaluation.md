@@ -26,9 +26,9 @@ Two additional evaluations are reported separately.
 
 VoiceCodeBench entity match uses the leaderboard's pinned Qwen judge for grading only. The judge counted 1,281 matches among 1,482 entities across 300 recordings.
 
-## Transcript clean-up (unreleased)
+## Transcript clean-up in 0.5.5
 
-The `finalize` step on the main branch removes ellipses after Skim selects a transcript. The Open ASR normalizer turns "..." into a standalone "." token, which is scored as an inserted word. Because the step only edits selected text, we applied it to the stored predictions instead of decoding again. Against Skim 0.5.4, which already includes the 0.5.3 loop recovery, it removes 487 errors and lowers the seven-split mean from **5.0556% to 5.0364%**.
+The `finalize` step added in 0.5.5 removes ellipses after Skim selects a transcript. The Open ASR normalizer turns "..." into a standalone "." token, which is scored as an inserted word. Because the step only edits selected text, we applied it to the stored predictions instead of decoding again. Against Skim 0.5.4, which already includes the 0.5.3 loop recovery, it removes 487 errors and lowers the seven-split mean from **5.0556% to 5.0364%**.
 
 | Public split | 0.5.4 errors | With clean-up | 0.5.4 WER (%) | With clean-up WER (%) |
 |---|---:|---:|---:|---:|
