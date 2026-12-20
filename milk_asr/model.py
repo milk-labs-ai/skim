@@ -1,4 +1,4 @@
-"""Milk Labs Skim 0.5.4. English transcription with optional word timestamps."""
+"""Milk Labs Skim 0.5.5. English transcription with optional word timestamps."""
 
 from dataclasses import dataclass
 from io import BytesIO

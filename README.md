@@ -2,9 +2,11 @@
 
 # Skim
 
-**English speech recognition with word timestamps, running locally on CPU or CUDA.** Skim 0.5.4 is a 4-bit derivative of [Cohere Transcribe 2.0 Nano](https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano). It has 456 million parameters. The default SafeTensors weights take 289 MB on disk.
+**English speech recognition with word timestamps, running locally on CPU or CUDA.** Skim 0.5.5 is a 4-bit derivative of [Cohere Transcribe 2.0 Nano](https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano). It has 456 million parameters. The default SafeTensors weights take 289 MB on disk.
 
-**New in 0.5.4** — Use `from milk_asr import SkimBatch` for offline CPU or Tesla T4 batches. See the [batch guide](docs/batch.md) and [earlier measurements](benchmarks/skim-053/README.md). The standard `Skim` interface remains available.
+**New in 0.5.5** — Final transcripts drop ellipses and runaway repeated phrases, which lowers the seven-split mean WER from 5.0556% to 5.0364%. See [evaluation](docs/evaluation.md).
+
+**In 0.5.4** — Use `from milk_asr import SkimBatch` for offline CPU or Tesla T4 batches. See the [batch guide](docs/batch.md) and [earlier measurements](benchmarks/skim-053/README.md). The standard `Skim` interface remains available.
 
 [Try Skim in your browser](https://huggingface.co/spaces/milk-labs/skim) · [Model and weights](https://huggingface.co/milk-labs/skim-0.5_cohere-transcribe-2.0-nano) · [Notebook](Try-Skim.ipynb) · [Benchmarks](docs/evaluation.md) · [How Skim got down to 220 MB](docs/research.md)
 
@@ -15,7 +17,7 @@ The browser demo plays a sample immediately. To transcribe your own clip, choose
 Start with Python 3.12 in a fresh virtual environment. For a CPU-only install on Linux, [install PyTorch first](#cpu-only-installation-on-linux). Then run these commands in your terminal.
 
 ```bash
-python -m pip install "https://github.com/milk-labs-ai/skim/releases/download/v0.5.4/milk_asr-0.5.4-py3-none-any.whl"
+python -m pip install "https://github.com/milk-labs-ai/skim/releases/download/v0.5.5/milk_asr-0.5.5-py3-none-any.whl#sha256=961d8526b1edff7e5a9ae8032a2cf5f5cf635c2f9a654ab7bb9c14512c2046e9"
 milk-asr --demo
 ```
 
@@ -61,7 +63,7 @@ See [model architecture and calibration](docs/model.md) for details, or the [Tra
 
 ## Performance
 
-Milk Labs measured **5.0788% mean word error rate** across seven public English short-form splits and **1,116.82× pooled real-time throughput** with a batched H200 evaluator. We used these public splits during development. The timing excludes word alignment. These measurements describe that evaluator, and browser or single-file performance will differ. See [split scores and reproduction instructions](docs/evaluation.md).
+Milk Labs measured **5.0788% mean word error rate** across seven public English short-form splits and **1,116.82× pooled real-time throughput** with a batched H200 evaluator. We used these public splits during development. The timing excludes word alignment. These measurements describe that evaluator, and browser or single-file performance will differ. The 0.5.3 loop recovery brought the seven-split mean to 5.0556%. The 0.5.5 transcript clean-up lowers it to 5.0364%. See [split scores and reproduction instructions](docs/evaluation.md).
 
 ## CPU-only installation on Linux
 

@@ -26,6 +26,25 @@ Two additional evaluations are reported separately.
 
 VoiceCodeBench entity match uses the leaderboard's pinned Qwen judge for grading only. The judge counted 1,281 matches among 1,482 entities across 300 recordings.
 
+## Transcript clean-up in 0.5.5
+
+The `finalize` step added in 0.5.5 removes ellipses after Skim selects a transcript. The Open ASR normalizer turns "..." into a standalone "." token, which is scored as an inserted word. Because the step only edits selected text, we applied it to the stored predictions instead of decoding again. Against Skim 0.5.4, which already includes the 0.5.3 loop recovery, it removes 487 errors and lowers the seven-split mean from **5.0556% to 5.0364%**.
+
+| Public split | 0.5.4 errors | With clean-up | 0.5.4 WER (%) | With clean-up WER (%) |
+|---|---:|---:|---:|---:|
+| AMI | 6,339 | 6,305 | 7.6978 | 7.6565 |
+| Earnings22 | 780 | 780 | 5.0663 | 5.0663 |
+| GigaSpeech | 29,044 | 28,914 | 7.3132 | 7.2805 |
+| SPGISpeech | 21,352 | 21,034 | 2.2044 | 2.1716 |
+| URGENT24 | 1,590 | 1,586 | 8.5737 | 8.5522 |
+| Voice Arena Monsoon | 1,435 | 1,435 | 2.9364 | 2.9364 |
+| VoxPopuli | 284 | 283 | 1.5972 | 1.5916 |
+| **Seven-split mean** | **60,824** | **60,337** | **5.0556** | **5.0364** |
+
+The 0.5.4 counts come from the [0.5.3 replay](https://huggingface.co/milk-labs/skim-0.5_cohere-transcribe-2.0-nano/blob/main/REGRESSION.md), which changed two AMI recordings. We decoded both again with 0.5.4 and the clean-up. Neither output contains an ellipsis or a loop, and each kept its 0.5.3 error count.
+
+The loop cut changes no test transcript once the 0.5.3 recovery runs. It guards against runaway output that both decoding passes share. We chose the 10-repeat cutoff after inspecting test outputs, because lower cutoffs clipped real repeated speech such as "no" said eight times. On the [256-clip regression set](../benchmarks/skim-054) on a Tesla T4, one transcript changed: a trailing "..." was removed, and edits went from 68 to 67 of 3,800 words. Development experiments and error breakdowns are in [asr-research](https://github.com/themilkman216/asr-research/tree/main/experiments/skim_wer).
+
 ## Measurement protocol
 
 We used the same [conditional second pass](model.md) on every split, with clean transcription on SPGISpeech and verbatim elsewhere. Both passes and waveform processing count toward inference time. File reads, resampling, duration sorting, synthetic warmup, scoring and word alignment are excluded. This evaluation measures transcription accuracy and throughput. It does not establish word-boundary accuracy.

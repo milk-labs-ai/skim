@@ -11,6 +11,7 @@ Skim uses a frozen R2a checkpoint. Its [quantization configuration](https://hugg
 - The [asset resolver](../milk_asr/assets.py) pins a Hub revision and checks hashes for weights, configuration and tokenizers.
 - [SafeTensors](https://huggingface.co/milk-labs/skim-0.5_cohere-transcribe-2.0-nano/tree/v0.5.2) is the default. For smaller transfers, the [compact codec](../milk_asr/codec.py) reverses lossless packing and verifies the restored checkpoint. The [conversion script](../convert_skim.py) checks tensor names, shapes, dtypes and bytes when exporting the compact checkpoint to SafeTensors.
 - The [decoding policy](../milk_asr/policy.py) first runs greedy decoding. If the result is empty or the mean log probability is at most −0.08, a four-beam pass replaces it. The score describes the first pass and is not a probability that the final text is correct.
+- After selection, `policy.finalize` removes ellipses ("..." and "…") and keeps one copy of any one- to three-word phrase repeated 10 or more times in a row. Timestamps describe the cleaned text.
 - The [alignment code](../milk_asr/model.py) times the selected transcript with the model's timestamp and boundary heads. Some tokens, including isolated punctuation, can lack timings.
 
 ## Quantization calibration

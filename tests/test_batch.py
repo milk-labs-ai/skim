@@ -6,7 +6,7 @@ from milk_asr import SkimBatch, __version__
 
 class BatchTest(unittest.TestCase):
     def test_api(self):
-        self.assertEqual(__version__, "0.5.4")
+        self.assertEqual(__version__, "0.5.5")
         with self.assertRaises(ValueError):
             SkimBatch("cuda")
 
