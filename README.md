@@ -17,7 +17,7 @@ The browser demo plays a sample immediately. To transcribe your own clip, choose
 Start with Python 3.12 in a fresh virtual environment. For a CPU-only install on Linux, [install PyTorch first](#cpu-only-installation-on-linux). Then run these commands in your terminal.
 
 ```bash
-python -m pip install "https://github.com/milk-labs-ai/skim/releases/download/v0.5.5/milk_asr-0.5.5-py3-none-any.whl#sha256=961d8526b1edff7e5a9ae8032a2cf5f5cf635c2f9a654ab7bb9c14512c2046e9"
+python -m pip install "https://github.com/milk-labs-ai/skim/releases/download/v0.5.5/milk_asr-0.5.5-py3-none-any.whl"
 milk-asr --demo
 ```
 
