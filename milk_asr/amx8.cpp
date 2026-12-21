@@ -1,6 +1,6 @@
-// Skim CPU encoder products on AMX 8-bit tiles: C[M,N] = bias + X[M,K] * W[N,K]^T for
-// 4-bit release weights W = q * S, q integers in [-8, 7] with one FP32 scale per 128
-// inputs.
+// Skim CPU products on AMX 8-bit tiles: C[M,N] = bias + X[M,K] * W[N,K]^T for 4-bit
+// release weights W = q * S, q integers in [-8, 7] with one FP32 scale per 128 inputs.
+// amx8_gemm and amx8_swiglu take the encoder's many rows, amx8_rows a decoding step's few.
 //
 // Each row's 128-value group is a fixed-point integer vector X = round(x / unit) with
 // its own FP32 unit, set so that the group's largest magnitude nearly fills D balanced
@@ -31,12 +31,13 @@ struct alignas(64) Config {
   uint8_t rows[16];
 };
 
-void configure() {
+// All tiles 16 rows of 64 bytes, but for tiles 0 to 1 of r0 rows and 2 to 3 of r2.
+void configure(int r0 = 16, int r2 = 16) {
   Config c;
   memset(&c, 0, sizeof c);
   c.palette = 1;
   for (int t = 0; t < 8; ++t) {
-    c.rows[t] = 16;
+    c.rows[t] = t < 2 ? r0 : t < 4 ? r2 : 16;
     c.colsb[t] = 64;
   }
   _tile_loadconfig(&c);
@@ -63,9 +64,11 @@ struct Input {
   }
 };
 
-// Digits and unit of one row's group.
+// Digits and unit of one row's group: 64 bytes for each digit, `plane` bytes apart, in
+// each of two k steps, `step` bytes apart.
 template <int D>
-inline void digits(const __m512 v[8], int8_t* at, float* unit) {
+inline void digits(const __m512 v[8], int8_t* at, float* unit, size_t plane = 1024,
+                   size_t step = D * 1024) {
   // Magnitudes compare as integers, which also ranks a NaN above every number, so a
   // group that is not finite gets a unit that is not.
   __m512i big = _mm512_castps_si512(_mm512_abs_ps(v[0]));
@@ -94,11 +97,11 @@ inline void digits(const __m512 v[8], int8_t* at, float* unit) {
     const __m512i b = _mm512_mask_blend_epi8(odd, _mm512_srli_epi32(y[0], 8), y[1]);
     const __m512i c = _mm512_mask_blend_epi8(odd, y[2], _mm512_slli_epi32(y[3], 8));
     const __m512i d = _mm512_mask_blend_epi8(odd, _mm512_srli_epi32(y[2], 8), y[3]);
-    int8_t* o = at + s * D * 1024;
+    int8_t* o = at + s * step;
     _mm512_storeu_si512(o, _mm512_mask_blend_epi16(up, a, _mm512_slli_epi32(c, 16)));
-    _mm512_storeu_si512(o + 1024, _mm512_mask_blend_epi16(up, b, _mm512_slli_epi32(d, 16)));
+    _mm512_storeu_si512(o + plane, _mm512_mask_blend_epi16(up, b, _mm512_slli_epi32(d, 16)));
     if (D == 3)
-      _mm512_storeu_si512(o + 2048, _mm512_mask_blend_epi16(up, _mm512_srli_epi32(a, 16), c));
+      _mm512_storeu_si512(o + 2 * plane, _mm512_mask_blend_epi16(up, _mm512_srli_epi32(a, 16), c));
   }
 }
 
@@ -375,4 +378,127 @@ extern "C" int amx8_swiglu(int M, int Mp, int N, int K, void* A, const int8_t* B
   if (digits == 3) return swiglu<3>(M, Mp, N, K, in, B, S, bias, rotate, mid, nc, rows8, lda), 1;
   if (digits == 2) return swiglu<2>(M, Mp, N, K, in, B, S, bias, rotate, mid, nc, rows8, lda), 1;
   return 0;
+}
+
+namespace {
+
+// Bytes that grow as needed, one per thread.
+struct Buffer {
+  void* p = nullptr;
+  size_t n = 0;
+  void* get(size_t bytes) {
+    if (n < bytes) {
+      free(p);
+      p = aligned_alloc(64, (bytes + 63) / 64 * 64);
+      n = p ? bytes : 0;
+    }
+    return p;
+  }
+};
+
+constexpr int kRows = 5;    // Rows of three digits that fit one tile.
+constexpr int kTiles = 2;   // Tiles of rows.
+constexpr int kRing = 8;    // Unpacked weight blocks, 2 KB each. More would crowd L1.
+constexpr int kLead = 6;    // Blocks unpacked ahead of the tiles.
+constexpr int kAhead = 2048;  // Bytes prefetched ahead of the unpacking.
+
+}  // namespace
+
+// y[M,N] = bias + x * W^T for M <= 10 rows of x (ldx apart), as in a decoding step, from
+// the release's 4-bit weights. `rotate` applies the Hadamard rotation to each group
+// first. A tile row holds one digit of one row of x, so five rows of three digits take
+// one tile and a group of 16 outputs two products.
+//
+// W: blocks of 1 KB, [N/16][K/128][16][64]. Byte 4i + c of vector j holds input 16c + j
+// of output i, plus 8, in its low nibble and input 64 + 16c + j in its high nibble.
+// S: FP32 [N/16][K/128][16].
+//
+// The products are a small part of the work. Reading each block, unpacking it to bytes
+// and loading those into tiles takes most of it, and a tile load that follows its bytes'
+// stores too closely waits for them. So blocks are unpacked a few ahead of the tiles, and
+// a block's sums are scaled after the next block's products are issued.
+extern "C" int amx8_rows(int M, int N, int K, const float* x, long ldx, int rotate,
+                         const uint8_t* W, const float* S, const float* bias, float* y) {
+  constexpr int D = 3;
+  if (M < 1 || M > kRows * kTiles || N < 16 || N % 16 || K < 128 || K % 128 || ldx < K)
+    return 0;
+  static thread_local Buffer digit_buffer, unit_buffer, weight_buffer;
+  const int G = K / 128, H = (M + kRows - 1) / kRows, last = M - (H - 1) * kRows;
+  // Digits [G][H][2 k steps][16 tile rows][64], units [G][M].
+  int8_t* A = static_cast<int8_t*>(digit_buffer.get((size_t)G * H * 2048));
+  float* unit = static_cast<float*>(unit_buffer.get((size_t)G * M * sizeof(float)));
+  int8_t* ring = static_cast<int8_t*>(weight_buffer.get(kRing * 2048));
+  if (!A || !unit || !ring) return 0;
+  for (int m = 0; m < M; ++m)
+    for (int g = 0; g < G; ++g) {
+      __m512 v[8];
+      for (int j = 0; j < 8; ++j) v[j] = _mm512_loadu_ps(x + m * ldx + g * 128 + 16 * j);
+      if (rotate) skim::rotate128(v);
+      digits<D>(v, A + ((size_t)g * H + m / kRows) * 2048 + (m % kRows) * D * 64,
+                unit + (size_t)g * M + m, 64, 1024);
+    }
+  configure(kRows * D, last * D);
+
+  // A nibble q + 8 to the byte q: bits 0 to 2 stay and bit 3, inverted, fills the rest.
+  const __m512i low = _mm512_set1_epi64(0x0102040808080808ull);
+  const __m512i high = _mm512_set1_epi64(0x1020408080808080ull);
+  const size_t blocks = (size_t)(N / 16) * G;
+  auto unpack = [&](size_t i) __attribute__((always_inline)) {
+    if (i >= blocks) return;
+    const uint8_t* w = W + i * 1024;
+    int8_t* b = ring + (i % kRing) * 2048;
+    for (int j = 0; j < 16; ++j) {
+      _mm_prefetch(reinterpret_cast<const char*>(w + kAhead + 64 * j), _MM_HINT_T0);
+      const __m512i v = _mm512_loadu_si512(w + 64 * j);
+      _mm512_store_si512(b + 64 * j, _mm512_gf2p8affine_epi64_epi8(v, low, 0xf8));
+      _mm512_store_si512(b + 1024 + 64 * j, _mm512_gf2p8affine_epi64_epi8(v, high, 0xf8));
+    }
+  };
+  for (int i = 0; i < kLead; ++i) unpack(i);
+
+  alignas(64) int32_t t[2][kTiles][16][16];
+  for (int n = 0; n < N / 16; ++n) {
+    __m512 acc[kRows * kTiles];
+    for (int m = 0; m < M; ++m)
+      acc[m] = bias ? _mm512_loadu_ps(bias + n * 16) : _mm512_setzero_ps();
+    auto finish = [&](int g) __attribute__((always_inline)) {
+      const __m512 s = _mm512_loadu_ps(S + ((size_t)n * G + g) * 16);
+      for (int m = 0; m < M; ++m) {
+        const int32_t(*d)[16] = t[g % 2][m / kRows] + (m % kRows) * D;
+        const __m512i lo = _mm512_add_epi32(_mm512_slli_epi32(_mm512_load_si512(d[1]), 8),
+                                            _mm512_load_si512(d[0]));
+        const __m512 v = _mm512_fmadd_ps(_mm512_cvtepi32_ps(_mm512_load_si512(d[2])),
+                                         _mm512_set1_ps(65536.0f), _mm512_cvtepi32_ps(lo));
+        const __m512 u = _mm512_set1_ps(unit[(size_t)g * M + m]);
+        acc[m] = _mm512_fmadd_ps(v, _mm512_mul_ps(s, u), acc[m]);
+      }
+    };
+    for (int g = 0; g < G; ++g) {
+      const size_t i = (size_t)n * G + g;
+      const int8_t *a = A + (size_t)g * H * 2048, *b = ring + (i % kRing) * 2048;
+      unpack(i + kLead);
+      _tile_loadd(6, b, 64);
+      _tile_loadd(7, b + 1024, 64);
+      if (H == 2) {
+        _tile_zero(0);
+        _tile_loadd(1, a, 64);
+        _tile_dpbssd(0, 1, 6);
+        _tile_loadd(1, a + 1024, 64);
+        _tile_dpbssd(0, 1, 7);
+        _tile_stored(0, t[g % 2][0], 64);
+        a += 2048;
+      }
+      _tile_zero(2);
+      _tile_loadd(3, a, 64);
+      _tile_dpbssd(2, 3, 6);
+      _tile_loadd(3, a + 1024, 64);
+      _tile_dpbssd(2, 3, 7);
+      _tile_stored(2, t[g % 2][H - 1], 64);
+      if (g) finish(g - 1);
+    }
+    finish(G - 1);
+    for (int m = 0; m < M; ++m) _mm512_storeu_ps(y + (size_t)m * N + n * 16, acc[m]);
+  }
+  _tile_release();
+  return 1;
 }

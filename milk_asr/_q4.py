@@ -17,10 +17,9 @@ import torch.nn.functional as F
 
 from . import runtime
 
+# Rows for the products that read the packed weights: on AVX-512, and on 8-bit AMX tiles.
 ROWS = 8
-# Rows the 8-bit tile kernel takes. A decoder prompt of six tokens for four items is
-# 24 rows, about twice as fast on tiles as on the wide AMX path.
-TILE_ROWS = 32
+TILE_ROWS = 10
 
 
 @lru_cache(maxsize=1)
@@ -164,25 +163,33 @@ def pack_vnni(packed, scales):
     return weights, scales.float().view(n // 16, 16, groups).transpose(1, 2).contiguous()
 
 
+def pack_tiles(packed, scales):
+    """Weights and scales for amx8_rows from `pack` output: per 16 outputs and group,
+    vector j byte 4i + c holds inputs 16c + j (low nibble) and 64 + 16c + j of output i."""
+    n, groups, _ = packed.shape
+    q = packed.view(n // 16, 16, groups, 4, 16).permute(0, 2, 4, 1, 3).contiguous()
+    return q, scales.float().view(n // 16, 16, groups).transpose(1, 2).contiguous()
+
+
 class Q4Linear(torch.nn.Module):
     def __init__(self, qweight, scales, dense, bias, hadamard, wide=None, packed=None):
         super().__init__()
         self.out_features, self.in_features = dense.shape
         if packed is None:
             packed = pack(qweight, self.out_features, self.in_features)
-        self.packed = packed
-        self.scales = scales.float().contiguous()
-        # 8-bit products where the CPU has them: AMX tiles for two or more rows, else
-        # VNNI. Both give the same results. `packed` stays for rows that are not
-        # finite, which they decline.
-        self.vnni, self.tiles = None, None
-        if vnni() and self.out_features % 16 == 0:
-            from . import _amx
+        # A few rows use the fastest product this CPU has: 8-bit AMX tiles, else 8-bit
+        # dot products (VNNI), else FP32. VNNI leaves rows that are not finite to FP32.
+        from . import _amx
 
-            self.vnni = pack_vnni(packed, self.scales)
-            self.tiles = _amx.kernel()
-        # More than ROWS rows (TILE_ROWS with 8-bit tiles): `wide` if given (exact
-        # weights on AMX), else `dense`.
+        self.amx = _amx.kernel() if self.out_features % 16 == 0 else None
+        self.tiles = self.vnni = self.packed = self.scales = None
+        if self.amx is not None:
+            self.tiles = pack_tiles(packed, scales)
+        else:
+            self.packed, self.scales = packed, scales.float().contiguous()
+            if vnni() and self.out_features % 16 == 0:
+                self.vnni = pack_vnni(packed, self.scales)
+        # More rows than that: `wide` if given (exact weights on AMX), else `dense`.
         self.wide = wide
         self.dense = None if wide is not None else dense
         self.bias = None if bias is None else bias.detach().float().contiguous()
@@ -202,19 +209,19 @@ class Q4Linear(torch.nn.Module):
         m = rows.shape[0]
         y = torch.empty(m, self.out_features)
         bias = self.bias.data_ptr() if self.bias is not None else None
-        if self.vnni is not None:
-            product = self.tiles.q4_amx8 if m > 1 and self.tiles is not None else self.lib.q4_vnni
-            if product(
+
+        def run(product, weights):
+            return product(
                 m, self.out_features, self.in_features, rows.data_ptr(), rows.stride(0),
-                int(self.hadamard > 1), self.vnni[0].data_ptr(), self.vnni[1].data_ptr(),
-                bias, y.data_ptr(),
-            ):
-                return y.view(*shape, self.out_features)
-        ok = self.lib.q4_linear(
-            m, self.out_features, self.in_features, rows.data_ptr(), rows.stride(0),
-            int(self.hadamard > 1), self.packed.data_ptr(), self.scales.data_ptr(),
-            self.bias.data_ptr() if self.bias is not None else None, y.data_ptr(),
-        )
+                int(self.hadamard > 1), weights[0].data_ptr(), weights[1].data_ptr(), bias,
+                y.data_ptr(),
+            )
+
+        if self.tiles is not None:
+            ok = run(self.amx.amx8_rows, self.tiles)
+        else:
+            ok = self.vnni is not None and run(self.lib.q4_vnni, self.vnni)
+            ok = ok or run(self.lib.q4_linear, (self.packed, self.scales))
         if not ok:
             raise RuntimeError("4-bit kernel rejected its inputs")
         return y.view(*shape, self.out_features)

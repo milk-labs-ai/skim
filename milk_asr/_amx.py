@@ -42,7 +42,7 @@ def kernel():
         flags = set(Path("/proc/cpuinfo").read_text().split())
     except OSError:
         return None
-    if not {"amx_tile", "amx_bf16", "amx_int8", "avx512_bf16", "avx512bw"} <= flags:
+    if not {"amx_tile", "amx_bf16", "amx_int8", "avx512_bf16", "avx512bw", "gfni"} <= flags:
         return None
     if _q4.kernel() is None:
         return None
@@ -59,6 +59,7 @@ def kernel():
                     "-mamx-tile",
                     "-mamx-bf16",
                     "-mamx-int8",
+                    "-mgfni",
                     "-ffp-contract=off",
                     "-fPIC",
                     "-shared",
@@ -100,8 +101,8 @@ def kernel():
     lib.sub_front.restype = lib.sub_depthwise.restype = lib.sub_mask_silu.restype = ct.c_int
     lib.block_conv.argtypes = [ct.c_int] * 4 + [ct.c_void_p] * 8
     lib.block_conv.restype = ct.c_int
-    lib.q4_amx8.argtypes = [ct.c_int] * 3 + [ct.c_void_p, ct.c_long, ct.c_int] + [ct.c_void_p] * 4
-    lib.q4_amx8.restype = ct.c_int
+    lib.amx8_rows.argtypes = [ct.c_int] * 3 + [ct.c_void_p, ct.c_long, ct.c_int] + [ct.c_void_p] * 4
+    lib.amx8_rows.restype = ct.c_int
     lib.amx_prep_taps.argtypes = [ct.c_int] * 4 + [ct.c_long] + [ct.c_int] * 3 + [ct.c_void_p] * 2
     lib.amx_prep_taps.restype = ct.c_int
     lib.head_norm.argtypes = [ct.c_int] * 3 + [ct.c_void_p] * 4 + [ct.c_float, ct.c_int, ct.c_void_p]

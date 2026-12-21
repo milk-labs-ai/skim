@@ -5,7 +5,7 @@ from types import SimpleNamespace
 
 import torch
 
-from milk_asr import _amx, runtime
+from milk_asr import _amx, _q4, runtime
 
 
 def release(n, k):
@@ -14,13 +14,20 @@ def release(n, k):
     scales = (torch.rand(n, k // 128) * 0.01 + 0.001).half().float()
     weight = q * scales.repeat_interleave(128, 1)
     return SimpleNamespace(
-        out_features=n, scales=scales, hadamard_block=128, bias=torch.randn(n),
-        dequantize=lambda _: weight,
+        in_features=k, out_features=n, scales=scales, hadamard_block=128, bias=torch.randn(n),
+        dequantize=lambda _: weight, integers=(q + 8).to(torch.uint8),
     )
 
 
 def product(layer):
     return _amx.AmxLinear(layer.dequantize(None), layer.bias, 128, layer.scales)
+
+
+def decoding(layer):
+    q = layer.integers.view(layer.out_features, -1, 2, 64)
+    packed = q[:, :, 0] | q[:, :, 1] << 4
+    dense = torch.empty(layer.out_features, layer.in_features, device="meta")
+    return _q4.Q4Linear(None, layer.scales, dense, layer.bias, 128, packed=packed)
 
 
 def reference(layer, x):
@@ -51,15 +58,29 @@ class Products(unittest.TestCase):
                 for row, want in zip(y, ref):
                     self.assertLess(error(row, want), limit)
 
+    def test_few_rows(self):
+        layer = release(160, 384)
+        linear = decoding(layer)
+        x = torch.randn(_q4.TILE_ROWS, 384) * torch.logspace(-6, 6, _q4.TILE_ROWS)[:, None]
+        ref = reference(layer, x)
+        every = linear(x)
+        for m in range(1, _q4.TILE_ROWS + 1):
+            y = linear(x[:m])
+            # A row's result does not depend on the rows beside it.
+            self.assertTrue(torch.equal(y, every[:m]))
+            for row, want in zip(y, ref):
+                self.assertLess(error(row, want), 5e-7)
+
     def test_zero_and_nan_rows(self):
         layer = release(64, 256)
-        x = torch.randn(20, 256)
+        x = torch.randn(8, 256)
         x[3] = 0
         x[5, 7] = float("nan")
-        y = product(layer)(x)
-        self.assertTrue(torch.equal(y[3], layer.bias))
-        self.assertTrue(y[5].isnan().all())
-        self.assertTrue(y[torch.arange(20) != 5].isfinite().all())
+        for linear in (product(layer), decoding(layer)):
+            y = linear(x)
+            self.assertTrue(torch.equal(y[3], layer.bias))
+            self.assertTrue(y[5].isnan().all())
+            self.assertTrue(y[torch.arange(8) != 5].isfinite().all())
 
     def test_norm_and_swiglu(self):
         gate, up, down = release(512, 256), release(512, 256), release(256, 512)
