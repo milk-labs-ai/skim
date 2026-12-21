@@ -16,10 +16,12 @@ single-part BF16 weights drop the last digit or limb of the activations.
 """
 
 import ctypes as ct
+import inspect
 import subprocess
 import tempfile
 from functools import lru_cache
 from pathlib import Path
+from typing import NamedTuple
 
 import torch
 
@@ -29,8 +31,9 @@ from . import _q4, runtime
 PAIRS = {2: ((0, 0), (1, 0), (2, 0), (1, 1), (0, 1)), 1: ((0, 0), (1, 0), (2, 0))}
 KC, MC = 768, 192
 # Columns per weight chunk. A chunk stays in L2 while every row block passes over it, so
-# BF16 weights of more than WIDE inputs, at two bytes each, take half the columns.
-NC = 512
+# BF16 weights of more than WIDE inputs, at two bytes each, take half the columns. NC8 is
+# for 4-bit weights and splits the model's 768 outputs evenly.
+NC, NC8 = 512, 384
 WIDE = 1024
 GROUP = 128
 
@@ -83,7 +86,10 @@ def kernel():
         [ct.c_int] * 3 + [ct.c_long] + [ct.c_int] * 2 + [ct.c_void_p] * 2 + [ct.c_float, ct.c_void_p]
     )
     lib.amx8_prep.restype = ct.c_int
-    lib.amx8_gemm.argtypes = [ct.c_int] * 3 + [ct.c_void_p] * 5 + [ct.c_int] * 2
+    lib.amx8_gemm.argtypes = (
+        [ct.c_int] * 4 + [ct.c_void_p] * 5
+        + [ct.c_long, ct.c_float, ct.c_void_p, ct.c_long] + [ct.c_int] * 2
+    )
     lib.amx8_gemm.restype = ct.c_int
     lib.amx8_swiglu.argtypes = (
         [ct.c_int] * 4 + [ct.c_void_p] * 4 + [ct.c_int, ct.c_void_p] + [ct.c_int] * 2
@@ -130,6 +136,15 @@ def scratch(n, slot=0):
     return _scratch[slot]
 
 
+class Sum(NamedTuple):
+    """Where a product adds its rows y: out = onto + gain * y. Both are contiguous FP32
+    tensors of one shape and may be the same one."""
+
+    onto: torch.Tensor
+    gain: float
+    out: torch.Tensor
+
+
 def factor(weight, scales):
     """Return q, exact in BF16, with weight == q * scale per 128 inputs, or None.
 
@@ -169,7 +184,7 @@ class AmxLinear(torch.nn.Module):
     stored as is, with unit scales. Otherwise it is stored as BF16 parts.
     """
 
-    def __init__(self, weight, bias, hadamard=0, scales=None):
+    def __init__(self, weight, bias, hadamard=0, scales=None, nc=NC8):
         super().__init__()
         n, k = weight.shape
         if k % 128 if hadamard > 1 else k % 32:
@@ -198,7 +213,7 @@ class AmxLinear(torch.nn.Module):
             self.eight = bool((q == q.round()).all()) and q.abs().max().item() <= 8
             if self.eight:
                 # Chunks of nc columns in the read order of amx8.cpp.
-                self.nc = NC
+                self.nc = nc
                 self.packed = torch.cat([
                     c.view(-1, 2, 16, k // 128, 2, 4, 16).permute(3, 0, 4, 1, 6, 2, 5).flatten()
                     for c in q.to(torch.int8).split(self.nc)
@@ -232,8 +247,13 @@ class AmxLinear(torch.nn.Module):
         self.norm_weight = norm.weight.detach().float().contiguous()
         self.eps = float(norm.variance_epsilon)
 
-    def forward(self, x):
-        return self.product(*self.split(x))
+    def forward(self, x, to=None):
+        return self.product(*self.split(x), to)
+
+    @property
+    def sums(self):
+        """Whether product takes a Sum."""
+        return self.eight and self.padded == self.out_features
 
     def room(self, mp, slot=0):
         """Scratch for the split activations of mp rows."""
@@ -268,27 +288,39 @@ class AmxLinear(torch.nn.Module):
             raise RuntimeError("AMX kernel rejected its inputs")
         return limbs, m, mp, shape
 
-    def product(self, limbs, m, mp, shape):
-        """y from the split activations of its input rows."""
-        k = self.in_features
-        out = torch.empty(mp, self.padded)
+    def product(self, limbs, m, mp, shape, to=None):
+        """y from the split activations of its input rows, or the Sum `to` with it."""
+        k, n = self.in_features, self.padded
         bias = self.bias.data_ptr() if self.bias is not None else None
-        if self.scales is not None:
-            product = self.lib.amx8_gemm if self.eight else self.lib.amx_gemm_q
-            ok = product(
-                mp, self.padded, k, limbs.data_ptr(), self.packed.data_ptr(),
-                self.scales.data_ptr(), bias, out.data_ptr(), self.nc, self.limbs,
+        if to is not None:
+            if not self.sums or to.out.shape != (*shape, n) or to.onto.shape != to.out.shape:
+                raise ValueError("Unsupported sum")
+            out = to.out
+        else:
+            out = torch.empty(m if self.eight else mp, n)
+        if self.eight:
+            ok = self.lib.amx8_gemm(
+                m, mp, n, k, limbs.data_ptr(), self.packed.data_ptr(), self.scales.data_ptr(),
+                bias, to.onto.data_ptr() if to else None, n, to.gain if to else 1.0,
+                out.data_ptr(), n, self.nc, self.limbs,
+            )
+        elif self.scales is not None:
+            ok = self.lib.amx_gemm_q(
+                mp, n, k, limbs.data_ptr(), self.packed.data_ptr(), self.scales.data_ptr(),
+                bias, out.data_ptr(), self.nc, self.limbs,
             )
         else:
             if self.limbs != 3:
                 raise RuntimeError("BF16 weight parts need three activation limbs")
             ok = self.lib.amx_gemm(
-                mp, self.padded, k, limbs.data_ptr(), self.packed.data_ptr(),
+                mp, n, k, limbs.data_ptr(), self.packed.data_ptr(),
                 len(self.pairs) // 2, self.pairs.data_ptr(), bias, out.data_ptr(),
                 KC, MC,
             )
         if not ok:
             raise RuntimeError("AMX kernel rejected its inputs")
+        if to is not None:
+            return out
         y = out[:m, : self.out_features]
         if self.padded != self.out_features:
             y = y.contiguous()
@@ -516,11 +548,12 @@ class FeedForward(torch.nn.Module):
             order = torch.arange(2 * self.width).view(2, -1, 16).transpose(0, 1).flatten()
             weight, scales = weight[order], scales[order]
             bias = bias[order] if bias is not None else None
-        self.gate_up = AmxLinear(weight, bias, gate.hadamard_block, scales)
+        # Chunks of whole 128-wide blocks of its output, two columns each.
+        self.gate_up = AmxLinear(weight, bias, gate.hadamard_block, scales, NC)
         if self.fused and not self.gate_up.eight:
             raise ValueError("Expected 4-bit weights")
 
-    def forward(self, x):
+    def forward(self, x, to=None):
         first, down = self.gate_up, self.down
         if self.fused:
             digits, m, mp, shape = first.split(x)
@@ -532,7 +565,7 @@ class FeedForward(torch.nn.Module):
                 int(down.hadamard > 1), mid.data_ptr(), first.nc, first.limbs,
             ):
                 raise RuntimeError("AMX kernel rejected its inputs")
-            return down.product(mid, m, mp, shape)
+            return down.product(mid, m, mp, shape, to)
         both = first(x)
         gate, up = both[..., : self.width], both[..., self.width :]
         # The stock module computes act_fn(gate) * up. Reuse the product's storage.
@@ -541,7 +574,7 @@ class FeedForward(torch.nn.Module):
         else:
             gate.copy_(self.act_fn(gate))
         gate.mul_(up)
-        return down(gate)
+        return down(gate, to)
 
 
 class Shared:
@@ -619,7 +652,7 @@ class EncoderAttention(torch.nn.Module):
             and not original.training
         )
 
-    def forward(self, hidden_states, position_embeddings, attention_mask, **kwargs):
+    def forward(self, hidden_states, position_embeddings, attention_mask, to=None, **kwargs):
         b, t, _ = hidden_states.shape
         h, d = self.heads, self.head_dim
         cos, sin = position_embeddings
@@ -641,7 +674,7 @@ class EncoderAttention(torch.nn.Module):
             q, k, v, attn_mask=attention_mask, dropout_p=0.0, scale=self.scaling
         )
         out = out.transpose(1, 2).reshape(b, t, h * d)
-        return self.o_proj(out), None
+        return self.o_proj(out, to), None
 
 
 def fuse_projections(layers):
@@ -717,7 +750,7 @@ class Convolution(torch.nn.Module):
             and pointwise2.in_features == dw.in_channels
         )
 
-    def forward(self, hidden_states, attention_mask=None):
+    def forward(self, hidden_states, attention_mask=None, to=None):
         b, t, _ = hidden_states.shape
         c = self.channels
         h = self.pointwise1(hidden_states)
@@ -737,7 +770,7 @@ class Convolution(torch.nn.Module):
         )
         if not ok:
             raise RuntimeError("Convolution kernel rejected its inputs")
-        return self.pointwise2(mid)
+        return self.pointwise2(mid, to)
 
 
 def rms_norm(module):
@@ -770,6 +803,51 @@ def absorb_norms(block):
     if isinstance(q, Slice) and rms_norm(getattr(block, "norm_self_att", None)):
         q.shared.linear.absorb_norm(block.norm_self_att)
         block.norm_self_att = torch.nn.Identity()
+
+
+def sums_in_place(block):
+    """Whether `block` holds only modules of this file whose output products take a Sum."""
+    kinds = {
+        "feed_forward1": (FeedForward, "down"), "self_attn": (EncoderAttention, "o_proj"),
+        "conv": (Convolution, "pointwise2"), "feed_forward2": (FeedForward, "down"),
+    }
+    norms = ("norm_feed_forward1", "norm_self_att", "norm_conv", "norm_feed_forward2")
+    names = ["self", "hidden_states", "attention_mask", "conv_mask", "position_embeddings", "kwargs"]
+    return (
+        list(inspect.signature(type(block).forward).parameters) == names
+        and all(isinstance(getattr(block, n, None), torch.nn.Identity) for n in norms)
+        and all(
+            isinstance(getattr(block, n, None), kind)
+            and isinstance(getattr(getattr(block, n), last), AmxLinear)
+            and getattr(getattr(block, n), last).sums
+            for n, (kind, last) in kinds.items()
+        )
+    )
+
+
+@lru_cache(maxsize=None)
+def summing(cls):
+    """A subclass of the encoder block whose residual sums are made by the products that
+    end its modules, in one tensor. It stays an instance of `cls`, by which transformers
+    finds the blocks whose outputs to record."""
+
+    def forward(self, hidden_states, attention_mask=None, conv_mask=None,
+                position_embeddings=None, **kwargs):
+        x = hidden_states
+        if not x.is_contiguous() or x.dtype != torch.float32:
+            x = x.float().contiguous()
+        # The caller may keep the input, so the first sum goes to a new tensor.
+        y = torch.empty(x.shape)
+        self.feed_forward1(x, Sum(x, 0.5, y))
+        self.self_attn(
+            hidden_states=y, position_embeddings=position_embeddings,
+            attention_mask=attention_mask, to=Sum(y, 1.0, y), **kwargs,
+        )
+        self.conv(y, attention_mask=conv_mask, to=Sum(y, 1.0, y))
+        return self.feed_forward2(y, Sum(y, 0.5, y))
+
+    forward.__doc__ = cls.forward.__doc__
+    return type(cls.__name__, (cls,), {"forward": forward, "__module__": cls.__module__})
 
 
 def fusable(layers):

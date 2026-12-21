@@ -94,6 +94,26 @@ class Products(unittest.TestCase):
         mid = torch.nn.functional.silu(reference(gate, z)) * reference(up, z)
         self.assertLess(error(block(x), reference(down, mid)), 1e-6)
 
+    def test_sum(self):
+        layer = release(768, 384)
+        linear = product(layer)
+        self.assertTrue(linear.sums)
+        x, onto = torch.randn(3, 13, 384), torch.randn(3, 13, 768)
+        for gain in (1.0, 0.5):
+            want = onto + gain * linear(x)
+            kept, out = onto.clone(), torch.empty(onto.shape)
+            self.assertTrue(torch.equal(linear(x, _amx.Sum(kept, gain, out)), want))
+            self.assertTrue(torch.equal(kept, onto))
+            # In place, and without touching the memory past the last row.
+            room = torch.full((40, 768), 7.0)
+            y = room[:39].view(3, 13, 768)
+            y.copy_(onto)
+            linear(x, _amx.Sum(y, gain, y))
+            self.assertTrue(torch.equal(y, want))
+            self.assertTrue((room[39] == 7).all())
+        with self.assertRaises(ValueError):
+            linear(x, _amx.Sum(onto, 1.0, onto[:2]))
+
 
 if __name__ == "__main__":
     unittest.main()

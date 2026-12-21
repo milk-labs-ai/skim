@@ -1,4 +1,4 @@
-// Skim CPU products on AMX 8-bit tiles: C[M,N] = bias + X[M,K] * W[N,K]^T for 4-bit
+// Skim CPU products on AMX 8-bit tiles: Y[M,N] = bias + X[M,K] * W[N,K]^T for 4-bit
 // release weights W = q * S, q integers in [-8, 7] with one FP32 scale per 128 inputs.
 // amx8_gemm and amx8_swiglu take the encoder's many rows, amx8_rows a decoding step's few.
 //
@@ -22,6 +22,27 @@
 #include "vmath.h"
 
 namespace {
+
+// Bytes that grow as needed, one per thread.
+struct Buffer {
+  void* p = nullptr;
+  size_t n = 0;
+  void* get(size_t bytes) {
+    if (n < bytes) {
+      free(p);
+      p = aligned_alloc(64, (bytes + 63) / 64 * 64);
+      n = p ? bytes : 0;
+    }
+    return p;
+  }
+};
+
+// Sums of 16 rows of one chunk's columns. Rows are one cache line longer than the chunk,
+// so that they do not share L1 sets.
+float* block_rows(size_t lda) {
+  static thread_local Buffer rows;
+  return static_cast<float*>(rows.get(16 * lda * sizeof(float)));
+}
 
 struct alignas(64) Config {
   uint8_t palette;
@@ -148,13 +169,26 @@ void prep(int M, int Mp, int K, long ldx, int rotate, const float* x, const floa
   }
 }
 
+// Where a product's rows go: out[m] = y[m], or onto[m] + gain * y[m], for the M valid
+// rows. Both hold N columns, ld apart.
+struct Output {
+  int M;
+  float* out;
+  const float* onto;
+  float gain;
+  size_t ldo, ldr;
+};
+
 // The digit sums of one group of a 16-row, 32-column block, still to be scaled and added
-// to c: t[2 * l + h] holds digit l of column half h.
+// to c: t[2 * l + h] holds digit l of column half h. The last group's results go to `to`
+// if it is set, from row m and column n on.
 struct Sums {
   const int32_t (*t)[16][16];
   const float *unit, *s, *bias;
   float* c;
   bool first;
+  const Output* to;
+  int m, n;
 };
 
 // Rows I % 16 to J of column half I / 16: c = unit * s * sum + c, or + bias for the
@@ -174,7 +208,16 @@ inline __attribute__((always_inline)) void finish(const Sums& p, size_t ldc) {
                           _mm512_set1_ps(65536.0f), v);
     float* at = p.c + r * ldc + 16 * h;
     const __m512 prior = p.first ? bias : _mm512_loadu_ps(at);
-    _mm512_storeu_ps(at, _mm512_fmadd_ps(v, _mm512_mul_ps(s, _mm512_set1_ps(p.unit[r])), prior));
+    __m512 y = _mm512_fmadd_ps(v, _mm512_mul_ps(s, _mm512_set1_ps(p.unit[r])), prior);
+    if (!p.to) {
+      _mm512_storeu_ps(at, y);
+    } else if (p.m + r < p.to->M) {
+      const size_t col = p.n + 16 * h;
+      if (p.to->onto)
+        y = _mm512_fmadd_ps(y, _mm512_set1_ps(p.to->gain),
+                            _mm512_loadu_ps(p.to->onto + (p.m + r) * p.to->ldr + col));
+      _mm512_storeu_ps(p.to->out + (p.m + r) * p.to->ldo + col, y);
+    }
   }
 }
 
@@ -261,10 +304,11 @@ struct Chunk {
     const long steps = (long)(Mp / 16) * (K / 64) * ((n1 - n0) / 32);
     ahead = (int)(((long)(n2 - n1) * K / 64 + steps - 1) / steps);
   }
-  // All groups of rows m to m + 16. c: column n0 of row m.
+  // All groups of rows m to m + 16, summed in c, 16 rows of these columns. The result
+  // stays there, or goes to `to`.
   template <int D>
   void rows(const Input& in, int m, int N, const float* S, const float* bias, float* c,
-            size_t ldc) {
+            size_t ldc, const Output* to = nullptr) {
     alignas(64) int32_t t[2][2 * D][16][16];
     Sums last;
     const Sums* before = nullptr;
@@ -274,7 +318,7 @@ struct Chunk {
         group<D>(in.digit(m, g), at + (size_t)g * (n1 - n0) * 128 + (size_t)(n - n0) * 128, t[i],
                  before, ldc, pf, end, ahead);
         last = {t[i], in.units(m, g), S + (size_t)g * N + n, bias ? bias + n : nullptr,
-                c + (n - n0), g == 0};
+                c + (n - n0), g == 0, g == in.G - 1 ? to : nullptr, m, n};
         before = &last;
       }
     finish<D, 0, 8>(last, ldc);
@@ -286,12 +330,11 @@ struct Chunk {
 
 template <int D>
 void gemm(int Mp, int N, int K, const Input& in, const int8_t* B, const float* S,
-          const float* bias, float* C, int nc) {
+          const float* bias, const Output& to, int nc, float* acc, size_t lda) {
   configure();
   for (int n0 = 0; n0 < N; n0 += nc) {
     Chunk chunk(B, Mp, N, K, nc, n0);
-    for (int m = 0; m < Mp; m += 16)
-      chunk.rows<D>(in, m, N, S, bias, C + (size_t)m * N + n0, N);
+    for (int m = 0; m < Mp; m += 16) chunk.rows<D>(in, m, N, S, bias, acc, lda, &to);
   }
   _tile_release();
 }
@@ -340,18 +383,24 @@ extern "C" int amx8_prep(int M, int Mp, int K, long ldx, int rotate, int digits,
   return 0;
 }
 
-// C[Mp,N] = bias + A * W^T. A: from amx8_prep. B: the integers q in chunks of nc columns
-// (the last may be narrower), each [K/128][blocks of 32 columns][2 k steps][2 halves]
-// [16][16 columns][4], the order the kernel reads them in, with the input order of A.
-// S: FP32 [K/128][N]. bias: N values or null.
-// The activation tiles of 16 rows and their part of C stay in L1 while a chunk's weights
-// pass over them from L2.
-extern "C" int amx8_gemm(int Mp, int N, int K, void* A, const int8_t* B, const float* S,
-                         const float* bias, float* C, int nc, int digits) {
-  if (Mp % 16 || N % 32 || K % 128 || nc % 32 || nc < 32) return 0;
+// C[M,N] = Y, or onto + gain * Y with `onto`, for Y = bias + A * W^T. The rows of C are
+// ldc apart and those of onto ldr. They may be the same memory. A: from amx8_prep, with Mp
+// rows. B: the integers q in chunks of nc columns (the last may be narrower), each [K/128]
+// [blocks of 32 columns][2 k steps][2 halves][16][16 columns][4], the order the kernel
+// reads them in, with the input order of A. S: FP32 [K/128][N]. bias: N values or null.
+// The sums of 16 rows stay in L1 while a chunk's weights pass over them from L2. Only the
+// last group writes to C.
+extern "C" int amx8_gemm(int M, int Mp, int N, int K, void* A, const int8_t* B, const float* S,
+                         const float* bias, const float* onto, long ldr, float gain, float* C,
+                         long ldc, int nc, int digits) {
+  if (Mp % 16 || Mp < M || N % 32 || K % 128 || nc % 32 || nc < 32) return 0;
+  const size_t lda = nc + 16;
+  float* acc = block_rows(lda);
+  if (!acc) return 0;
   const Input in(A, Mp, K, digits);
-  if (digits == 3) return gemm<3>(Mp, N, K, in, B, S, bias, C, nc), 1;
-  if (digits == 2) return gemm<2>(Mp, N, K, in, B, S, bias, C, nc), 1;
+  const Output to{M, C, onto, gain, (size_t)ldc, (size_t)ldr};
+  if (digits == 3) return gemm<3>(Mp, N, K, in, B, S, bias, to, nc, acc, lda), 1;
+  if (digits == 2) return gemm<2>(Mp, N, K, in, B, S, bias, to, nc, acc, lda), 1;
   return 0;
 }
 
@@ -359,21 +408,13 @@ extern "C" int amx8_gemm(int Mp, int N, int K, void* A, const int8_t* B, const f
 // second: out = digits of SiLU(gate) * up for the M valid rows, rotated in 128-wide
 // blocks if `rotate`, and zero for rows M to Mp, as amx8_prep makes them. B, S and bias
 // hold the gate and up columns interleaved in 16-column blocks (gate block i at columns
-// 32i, up block i at 32i + 16), so out has N / 2 inputs. Each 16 rows of a chunk sum
-// their groups in a local buffer instead of in an Mp x N output.
+// 32i, up block i at 32i + 16), so out has N / 2 inputs.
 extern "C" int amx8_swiglu(int M, int Mp, int N, int K, void* A, const int8_t* B, const float* S,
                            const float* bias, int rotate, void* out, int nc, int digits) {
   if (Mp % 16 || Mp < M || N % 256 || K % 128 || nc % 256 || nc < 256) return 0;
-  static thread_local float* rows8 = nullptr;
-  static thread_local int cap = 0;
-  // Rows one cache line longer than the chunk, so that they do not share L1 sets.
   const size_t lda = nc + 16;
-  if (cap < nc) {
-    free(rows8);
-    rows8 = static_cast<float*>(aligned_alloc(64, 16 * lda * sizeof(float)));
-    cap = rows8 ? nc : 0;
-    if (!rows8) return 0;
-  }
+  float* rows8 = block_rows(lda);
+  if (!rows8) return 0;
   const Input in(A, Mp, K, digits), mid(out, Mp, N / 2, digits);
   if (digits == 3) return swiglu<3>(M, Mp, N, K, in, B, S, bias, rotate, mid, nc, rows8, lda), 1;
   if (digits == 2) return swiglu<2>(M, Mp, N, K, in, B, S, bias, rotate, mid, nc, rows8, lda), 1;
@@ -381,20 +422,6 @@ extern "C" int amx8_swiglu(int M, int Mp, int N, int K, void* A, const int8_t* B
 }
 
 namespace {
-
-// Bytes that grow as needed, one per thread.
-struct Buffer {
-  void* p = nullptr;
-  size_t n = 0;
-  void* get(size_t bytes) {
-    if (n < bytes) {
-      free(p);
-      p = aligned_alloc(64, (bytes + 63) / 64 * 64);
-      n = p ? bytes : 0;
-    }
-    return p;
-  }
-};
 
 constexpr int kRows = 5;    // Rows of three digits that fit one tile.
 constexpr int kTiles = 2;   // Tiles of rows.

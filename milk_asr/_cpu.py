@@ -214,6 +214,8 @@ def fold(model, path=""):
             return _amx.Convolution(model, pw1, pw2).eval()
     if kind == "CohereAsrV2EncoderBlock" and path.startswith("model.encoder."):
         _amx.absorb_norms(result)
+        if _amx.sums_in_place(result):
+            result.__class__ = _amx.summing(type(model))
     if (
         kind == "CohereAsrV2Attention"
         and path.startswith("model.decoder.")
