@@ -12,9 +12,9 @@ class SkimBatch:
 
     reduced_precision: CPU only, off by default. Where the CPU has AMX, the matrix
     products of the encoder and the alignment heads, and the decoder's over the encoder
-    frames and over prompts of more than 32 rows, keep a 16-bit significand of each
-    activation instead of FP32's 24 bits. This is faster, but results no longer track
-    FP32 arithmetic, and a near tie between two words can resolve differently.
+    frames and over prompts of more than 32 rows, keep about 16 bits of each activation
+    instead of FP32's 24. This is faster, but results no longer track FP32 arithmetic,
+    and a near tie between two words can resolve differently.
     """
 
     def __init__(

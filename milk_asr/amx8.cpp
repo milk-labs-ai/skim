@@ -1,0 +1,333 @@
+// Skim CPU encoder products on AMX 8-bit tiles: C[M,N] = bias + X[M,K] * W[N,K]^T for
+// 4-bit release weights W = q * S, q integers in [-8, 7] with one FP32 scale per 128
+// inputs.
+//
+// Each row's 128-value group is a fixed-point integer vector X = round(x / unit) with
+// its own FP32 unit, set so that the group's largest magnitude nearly fills D balanced
+// signed 8-bit digits: x = unit * sum_l 256^l d_l. Three digits hold 23 bits and a
+// sign, two hold 15. Every digit times the 8-bit weights sums exactly in 32-bit
+// integers over the group. The D sums are then combined and scaled in FP32 and added
+// over groups. With three digits the result is closer to the exact product than an
+// FP32 matrix product is.
+//
+// One tile product covers 64 inputs of 16 rows and 16 columns for one digit, so a group
+// takes 2 * D of them, against 12 for three BF16 limbs.
+#include <immintrin.h>
+#include <math.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "fwht.h"
+#include "vmath.h"
+
+namespace {
+
+struct alignas(64) Config {
+  uint8_t palette;
+  uint8_t start;
+  uint8_t pad[14];
+  uint16_t colsb[16];
+  uint8_t rows[16];
+};
+
+void configure() {
+  Config c;
+  memset(&c, 0, sizeof c);
+  c.palette = 1;
+  for (int t = 0; t < 8; ++t) {
+    c.rows[t] = 16;
+    c.colsb[t] = 64;
+  }
+  _tile_loadconfig(&c);
+}
+
+// Activations of Mp rows (a multiple of 16) and K inputs, `D` digits:
+//   int8 [Mp/16][K/128][2 k steps][D digits][16 rows][64], then
+//   FP32 [Mp/16][K/128][16 rows], the units.
+// Byte 4i + c of a 64-byte tile row holds input 16c + i of its k step.
+struct Input {
+  int8_t* d;
+  float* unit;
+  int G, D;
+  Input(void* at, int Mp, int K, int digits)
+      : d(static_cast<int8_t*>(at)),
+        unit(reinterpret_cast<float*>(d + (size_t)Mp * K * digits)),
+        G(K / 128),
+        D(digits) {}
+  int8_t* digit(int m, int g) const {
+    return d + ((size_t)(m / 16) * G + g) * D * 2048 + (m % 16) * 64;
+  }
+  float* units(int m, int g) const {
+    return unit + ((size_t)(m / 16) * G + g) * 16 + m % 16;
+  }
+};
+
+// Digits and unit of one row's group.
+template <int D>
+inline void digits(const __m512 v[8], int8_t* at, float* unit) {
+  // Magnitudes compare as integers, which also ranks a NaN above every number, so a
+  // group that is not finite gets a unit that is not.
+  __m512i big = _mm512_castps_si512(_mm512_abs_ps(v[0]));
+  for (int j = 1; j < 8; ++j)
+    big = _mm512_max_epi32(big, _mm512_castps_si512(_mm512_abs_ps(v[j])));
+  const float top = _mm_cvtss_f32(_mm_castsi128_ps(_mm_cvtsi32_si128(_mm512_reduce_max_epi32(big))));
+  // Balanced digits reach 0x7f7f7f (three) and 0x7f7f (two). Stay a rounding below.
+  const float full = D == 3 ? 8355000.0f : 32639.0f;
+  // A subnormal group rounds to zero, as its products vanish in FP32 sums.
+  const float scale = top > 1e-30f ? full / top : 0.0f;
+  *unit = top / full;
+  const __m512 f = _mm512_set1_ps(scale);
+  // (X + 0x808080) ^ 0x808080 has the balanced digits of X as its low bytes.
+  const __m512i half = _mm512_set1_epi32(0x808080);
+  const __mmask64 odd = 0xaaaaaaaaaaaaaaaaull;
+  const __mmask32 up = 0xaaaaaaaau;
+  for (int s = 0; s < 2; ++s) {
+    __m512i y[4];
+    for (int j = 0; j < 4; ++j) {
+      const __m512i X = _mm512_cvt_roundps_epi32(_mm512_mul_ps(v[4 * s + j], f),
+                                                 _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+      y[j] = _mm512_xor_si512(_mm512_add_epi32(X, half), half);
+    }
+    // Transpose the 4 x 4 bytes of each lane: digit l of the four registers.
+    const __m512i a = _mm512_mask_blend_epi8(odd, y[0], _mm512_slli_epi32(y[1], 8));
+    const __m512i b = _mm512_mask_blend_epi8(odd, _mm512_srli_epi32(y[0], 8), y[1]);
+    const __m512i c = _mm512_mask_blend_epi8(odd, y[2], _mm512_slli_epi32(y[3], 8));
+    const __m512i d = _mm512_mask_blend_epi8(odd, _mm512_srli_epi32(y[2], 8), y[3]);
+    int8_t* o = at + s * D * 1024;
+    _mm512_storeu_si512(o, _mm512_mask_blend_epi16(up, a, _mm512_slli_epi32(c, 16)));
+    _mm512_storeu_si512(o + 1024, _mm512_mask_blend_epi16(up, b, _mm512_slli_epi32(d, 16)));
+    if (D == 3)
+      _mm512_storeu_si512(o + 2048, _mm512_mask_blend_epi16(up, _mm512_srli_epi32(a, 16), c));
+  }
+}
+
+template <int D>
+inline void no_digits(int8_t* at, float* unit) {
+  for (int p = 0; p < 2 * D; ++p) _mm512_storeu_si512(at + p * 1024, _mm512_setzero_si512());
+  *unit = 0;
+}
+
+template <int D>
+void prep(int M, int Mp, int K, long ldx, int rotate, const float* x, const float* w, float eps,
+          const Input& out) {
+  for (int m = 0; m < Mp; ++m) {
+    if (m >= M) {
+      for (int g = 0; g < K / 128; ++g) no_digits<D>(out.digit(m, g), out.units(m, g));
+      continue;
+    }
+    const float* xr = x + m * ldx;
+    __m512 r = _mm512_set1_ps(1.0f);
+    if (w) {
+      __m512 a[4] = {_mm512_setzero_ps(), _mm512_setzero_ps(), _mm512_setzero_ps(),
+                     _mm512_setzero_ps()};
+      for (int k = 0; k < K; k += 64)
+        for (int j = 0; j < 4; ++j) {
+          const __m512 v = _mm512_loadu_ps(xr + k + 16 * j);
+          a[j] = _mm512_add_ps(a[j], _mm512_mul_ps(v, v));
+        }
+      const float sum = _mm512_reduce_add_ps(
+          _mm512_add_ps(_mm512_add_ps(a[0], a[1]), _mm512_add_ps(a[2], a[3])));
+      // torch's vectorized rsqrt: 1 / sqrt, each correctly rounded.
+      const __m512 d = _mm512_sqrt_ps(_mm512_set1_ps(sum / (float)K + eps));
+      r = _mm512_div_ps(_mm512_set1_ps(1.0f), d);
+    }
+    for (int g = 0; g < K / 128; ++g) {
+      __m512 v[8];
+      for (int j = 0; j < 8; ++j) {
+        const int k = 128 * g + 16 * j;
+        v[j] = _mm512_loadu_ps(xr + k);
+        if (w) v[j] = _mm512_mul_ps(_mm512_loadu_ps(w + k), _mm512_mul_ps(v[j], r));
+      }
+      if (rotate) skim::rotate128(v);
+      digits<D>(v, out.digit(m, g), out.units(m, g));
+    }
+  }
+}
+
+// One group of a 16-row, 32-column block, added to c (or to bias when `first`).
+// a: the group's activation tiles. b: its weights for these columns, [2 k steps]
+// [2 halves of 16 columns][16][64]. Also issues `ahead` L2 prefetches from *pf, up to
+// end, per k step.
+template <int D>
+inline void group(const int8_t* a, const float* unit, const int8_t* b, const float* s,
+                  const float* bias, bool first, float* c, size_t ldc, const char*& pf,
+                  const char* end, int ahead) {
+  alignas(64) int32_t t[2 * D][16][16];
+  _tile_zero(0);
+  _tile_zero(1);
+  _tile_zero(2);
+  _tile_zero(3);
+  if (D == 3) {
+    _tile_zero(4);
+    _tile_zero(5);
+  }
+  for (int k = 0; k < 2; ++k) {
+    for (int i = 0; i < ahead && pf < end; ++i, pf += 64) _mm_prefetch(pf, _MM_HINT_T1);
+    const int8_t* ak = a + k * D * 1024;
+    const int8_t* bk = b + k * 2048;
+    // Six sums leave one tile for each operand. This order loads seven for six products.
+    _tile_loadd(6, ak, 64);
+    _tile_loadd(7, bk, 64);
+    _tile_dpbssd(0, 6, 7);
+    _tile_loadd(7, bk + 1024, 64);
+    _tile_dpbssd(1, 6, 7);
+    _tile_loadd(6, ak + 1024, 64);
+    _tile_dpbssd(3, 6, 7);
+    _tile_loadd(7, bk, 64);
+    _tile_dpbssd(2, 6, 7);
+    if (D == 3) {
+      _tile_loadd(6, ak + 2048, 64);
+      _tile_dpbssd(4, 6, 7);
+      _tile_loadd(7, bk + 1024, 64);
+      _tile_dpbssd(5, 6, 7);
+    }
+  }
+  _tile_stored(0, t[0], 64);
+  _tile_stored(1, t[1], 64);
+  _tile_stored(2, t[2], 64);
+  _tile_stored(3, t[3], 64);
+  if (D == 3) {
+    _tile_stored(4, t[2 * D - 2], 64);
+    _tile_stored(5, t[2 * D - 1], 64);
+  }
+  for (int h = 0; h < 2; ++h) {
+    const __m512 sv = _mm512_loadu_ps(s + 16 * h);
+    const __m512 bv = first && bias ? _mm512_loadu_ps(bias + 16 * h) : _mm512_setzero_ps();
+    for (int r = 0; r < 16; ++r) {
+      // Exact in 32 bits: a digit's sum is below 2^17.
+      const __m512i lo = _mm512_add_epi32(_mm512_slli_epi32(_mm512_load_si512(t[2 + h][r]), 8),
+                                          _mm512_load_si512(t[h][r]));
+      __m512 v = _mm512_cvtepi32_ps(lo);
+      if (D == 3)
+        v = _mm512_fmadd_ps(_mm512_cvtepi32_ps(_mm512_load_si512(t[2 * D - 2 + h][r])),
+                            _mm512_set1_ps(65536.0f), v);
+      float* at = c + (size_t)r * ldc + 16 * h;
+      const __m512 prior = first ? bv : _mm512_loadu_ps(at);
+      _mm512_storeu_ps(at, _mm512_fmadd_ps(v, _mm512_mul_ps(sv, _mm512_set1_ps(unit[r])), prior));
+    }
+  }
+}
+
+// Columns n0 to n1 of N, one chunk of the weights, and the prefetches of the next into
+// L2, spread over this chunk's k steps so that its first pass does not wait on memory.
+struct Chunk {
+  const int8_t* at;
+  const char *pf, *end;
+  int n0, n1, ahead;
+  Chunk(const int8_t* B, int Mp, int N, int K, int nc, int first)
+      : at(B + (size_t)first * K), n0(first), n1(first + nc < N ? first + nc : N) {
+    const int n2 = n1 + nc < N ? n1 + nc : N;
+    pf = reinterpret_cast<const char*>(B + (size_t)n1 * K);
+    end = pf + (size_t)(n2 - n1) * K;
+    const long steps = (long)(Mp / 16) * (K / 64) * ((n1 - n0) / 32);
+    ahead = (int)(((long)(n2 - n1) * K / 64 + steps - 1) / steps);
+  }
+  // All groups of rows m to m + 16. c: column n0 of row m.
+  template <int D>
+  void rows(const Input& in, int m, int N, const float* S, const float* bias, float* c,
+            size_t ldc) {
+    for (int g = 0; g < in.G; ++g)
+      for (int n = n0; n < n1; n += 32)
+        group<D>(in.digit(m, g), in.units(m, g),
+                 at + (size_t)g * (n1 - n0) * 128 + (size_t)(n - n0) * 128,
+                 S + (size_t)g * N + n, bias ? bias + n : nullptr, g == 0, c + (n - n0), ldc, pf,
+                 end, ahead);
+  }
+};
+
+template <int D>
+void gemm(int Mp, int N, int K, const Input& in, const int8_t* B, const float* S,
+          const float* bias, float* C, int nc) {
+  configure();
+  for (int n0 = 0; n0 < N; n0 += nc) {
+    Chunk chunk(B, Mp, N, K, nc, n0);
+    for (int m = 0; m < Mp; m += 16)
+      chunk.rows<D>(in, m, N, S, bias, C + (size_t)m * N + n0, N);
+  }
+  _tile_release();
+}
+
+template <int D>
+void swiglu(int M, int Mp, int N, int K, const Input& in, const int8_t* B, const float* S,
+            const float* bias, int rotate, const Input& out, int nc, float* acc, size_t lda) {
+  configure();
+  for (int n0 = 0; n0 < N; n0 += nc) {
+    Chunk chunk(B, Mp, N, K, nc, n0);
+    for (int m = 0; m < Mp; m += 16) {
+      chunk.rows<D>(in, m, N, S, bias, acc, lda);
+      for (int r = 0; r < 16; ++r)
+        for (int p = 0; p < chunk.n1 - n0; p += 256) {
+          // 128 SwiGLU columns come from 8 interleaved column pairs.
+          const int g = (n0 + p) / 256;
+          if (m + r >= M) {
+            no_digits<D>(out.digit(m + r, g), out.units(m + r, g));
+            continue;
+          }
+          const float* a = acc + r * lda + p;
+          __m512 v[8];
+          for (int j = 0; j < 8; ++j)
+            v[j] = _mm512_mul_ps(skim::silu_ps(_mm512_load_ps(a + 32 * j)),
+                                 _mm512_load_ps(a + 32 * j + 16));
+          if (rotate) skim::rotate128(v);
+          digits<D>(v, out.digit(m + r, g), out.units(m + r, g));
+        }
+    }
+  }
+  _tile_release();
+}
+
+}  // namespace
+
+// x: M rows of K FP32 values, ldx apart. With w, each row first gets an RMS norm,
+// w * (x * rsqrt(mean(x * x) + eps)), as torch computes it but for the order of the
+// mean's sum. `rotate` then applies the Hadamard rotation to each group. out takes Mp
+// rows in the layout of Input; rows past M are zero.
+extern "C" int amx8_prep(int M, int Mp, int K, long ldx, int rotate, int digits, const float* x,
+                         const float* w, float eps, void* out) {
+  if (Mp % 16 || Mp < M || K % 128) return 0;
+  const Input in(out, Mp, K, digits);
+  if (digits == 3) return prep<3>(M, Mp, K, ldx, rotate, x, w, eps, in), 1;
+  if (digits == 2) return prep<2>(M, Mp, K, ldx, rotate, x, w, eps, in), 1;
+  return 0;
+}
+
+// C[Mp,N] = bias + A * W^T. A: from amx8_prep. B: the integers q in chunks of nc columns
+// (the last may be narrower), each [K/128][blocks of 32 columns][2 k steps][2 halves]
+// [16][16 columns][4], the order the kernel reads them in, with the input order of A.
+// S: FP32 [K/128][N]. bias: N values or null.
+// The activation tiles of 16 rows and their part of C stay in L1 while a chunk's weights
+// pass over them from L2.
+extern "C" int amx8_gemm(int Mp, int N, int K, void* A, const int8_t* B, const float* S,
+                         const float* bias, float* C, int nc, int digits) {
+  if (Mp % 16 || N % 32 || K % 128 || nc % 32 || nc < 32) return 0;
+  const Input in(A, Mp, K, digits);
+  if (digits == 3) return gemm<3>(Mp, N, K, in, B, S, bias, C, nc), 1;
+  if (digits == 2) return gemm<2>(Mp, N, K, in, B, S, bias, C, nc), 1;
+  return 0;
+}
+
+// The SwiGLU feed-forward's first product, written straight into the digits of the
+// second: out = digits of SiLU(gate) * up for the M valid rows, rotated in 128-wide
+// blocks if `rotate`, and zero for rows M to Mp, as amx8_prep makes them. B, S and bias
+// hold the gate and up columns interleaved in 16-column blocks (gate block i at columns
+// 32i, up block i at 32i + 16), so out has N / 2 inputs. Each 16 rows of a chunk sum
+// their groups in a local buffer instead of in an Mp x N output.
+extern "C" int amx8_swiglu(int M, int Mp, int N, int K, void* A, const int8_t* B, const float* S,
+                           const float* bias, int rotate, void* out, int nc, int digits) {
+  if (Mp % 16 || Mp < M || N % 256 || K % 128 || nc % 256 || nc < 256) return 0;
+  static thread_local float* rows8 = nullptr;
+  static thread_local int cap = 0;
+  // Rows one cache line longer than the chunk, so that they do not share L1 sets.
+  const size_t lda = nc + 16;
+  if (cap < nc) {
+    free(rows8);
+    rows8 = static_cast<float*>(aligned_alloc(64, 16 * lda * sizeof(float)));
+    cap = rows8 ? nc : 0;
+    if (!rows8) return 0;
+  }
+  const Input in(A, Mp, K, digits), mid(out, Mp, N / 2, digits);
+  if (digits == 3) return swiglu<3>(M, Mp, N, K, in, B, S, bias, rotate, mid, nc, rows8, lda), 1;
+  if (digits == 2) return swiglu<2>(M, Mp, N, K, in, B, S, bias, rotate, mid, nc, rows8, lda), 1;
+  return 0;
+}

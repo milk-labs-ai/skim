@@ -1,18 +1,18 @@
-"""Encoder matrix products with AMX BF16 tiles at FP32-level accuracy.
+"""Encoder matrix products with AMX tiles at FP32-level accuracy.
 
-FP32 activations split into three BF16 limbs. AMX multiplies BF16 pairs exactly
-and accumulates in FP32. The release's 4-bit weights are (q - 8) * scale with FP16
-scales per 128 inputs. The integers q - 8 are exact in BF16, so tiles sum each group
-with the three limbs and the kernel scales the group sums in FP32. Results differ
-from an FP32 matrix product only by rounding order.
+The release's 4-bit weights are (q - 8) * scale with FP16 scales per 128 inputs. Their
+products run on 8-bit tiles: each 128-value group of an activation row becomes 24-bit
+fixed point, in three signed 8-bit digits under one FP32 unit. Tiles sum the digits
+times the integers q - 8 exactly, and the kernel combines and scales the group sums in
+FP32 (amx8.cpp). The result is closer to the exact product than an FP32 matrix product.
 
-Weights without that form, such as the BF16 alignment heads, use BF16 parts of the
-weight instead: one part if exact, else two, keeping the five largest of the six
+Other weights, such as the BF16 alignment heads, run on BF16 tiles (amx.cpp). FP32
+activations split into three BF16 limbs, which AMX multiplies exactly and accumulates in
+FP32. A weight has one BF16 part if exact, else two, keeping the five largest of the six
 limb and part products. The omitted term is below FP32 rounding.
 
-`reduce_precision` is an opt-in trade of that accuracy for speed: products whose
-weights are stored as single BF16 values drop the third limb, keeping a 16-bit
-significand of each activation and a third fewer tile products.
+`reduce_precision` is an opt-in trade of that accuracy for speed: products with 4-bit or
+single-part BF16 weights drop the last digit or limb of the activations.
 """
 
 import ctypes as ct
@@ -28,16 +28,11 @@ from . import _q4, runtime
 # Grouped by weight part so each part's tiles load once per K step.
 PAIRS = {2: ((0, 0), (1, 0), (2, 0), (1, 1), (0, 1)), 1: ((0, 0), (1, 0), (2, 0))}
 KC, MC = 768, 192
+# Columns per weight chunk. A chunk stays in L2 while every row block passes over it, so
+# BF16 weights of more than WIDE inputs, at two bytes each, take half the columns.
 NC = 512
-# A chunk of NC columns stays in L2 while every row block passes over it. Past this
-# input width a chunk would not fit, so it has half the columns.
 WIDE = 1024
 GROUP = 128
-
-
-def chunk(k):
-    """Columns per weight chunk for k inputs."""
-    return NC // 2 if k > WIDE else NC
 
 
 @lru_cache(maxsize=1)
@@ -47,7 +42,7 @@ def kernel():
         flags = set(Path("/proc/cpuinfo").read_text().split())
     except OSError:
         return None
-    if not {"amx_tile", "amx_bf16", "avx512_bf16", "avx512bw"} <= flags:
+    if not {"amx_tile", "amx_bf16", "amx_int8", "avx512_bf16", "avx512bw"} <= flags:
         return None
     if _q4.kernel() is None:
         return None
@@ -68,6 +63,7 @@ def kernel():
                     "-fPIC",
                     "-shared",
                     str(Path(__file__).with_name("amx.cpp")),
+                    str(Path(__file__).with_name("amx8.cpp")),
                     str(Path(__file__).with_name("sub.cpp")),
                     str(Path(__file__).with_name("block.cpp")),
                     "-o",
@@ -82,20 +78,22 @@ def kernel():
     lib.amx_init.restype = ct.c_int
     lib.amx_prep.argtypes = [ct.c_int] * 3 + [ct.c_long] + [ct.c_int] * 2 + [ct.c_void_p] * 2
     lib.amx_prep.restype = ct.c_int
-    lib.amx_prep_ex.argtypes = (
-        [ct.c_int] * 3 + [ct.c_long] + [ct.c_int] * 3 + [ct.c_void_p] * 2 + [ct.c_float, ct.c_void_p]
+    lib.amx8_prep.argtypes = (
+        [ct.c_int] * 3 + [ct.c_long] + [ct.c_int] * 2 + [ct.c_void_p] * 2 + [ct.c_float, ct.c_void_p]
     )
-    lib.amx_prep_ex.restype = ct.c_int
+    lib.amx8_prep.restype = ct.c_int
+    lib.amx8_gemm.argtypes = [ct.c_int] * 3 + [ct.c_void_p] * 5 + [ct.c_int] * 2
+    lib.amx8_gemm.restype = ct.c_int
+    lib.amx8_swiglu.argtypes = (
+        [ct.c_int] * 4 + [ct.c_void_p] * 4 + [ct.c_int, ct.c_void_p] + [ct.c_int] * 2
+    )
+    lib.amx8_swiglu.restype = ct.c_int
     lib.amx_gemm.argtypes = (
         [ct.c_int] * 3 + [ct.c_void_p] * 2 + [ct.c_int] + [ct.c_void_p] * 3 + [ct.c_int] * 2
     )
     lib.amx_gemm.restype = ct.c_int
     lib.amx_gemm_q.argtypes = [ct.c_int] * 3 + [ct.c_void_p] * 5 + [ct.c_int] * 2
     lib.amx_gemm_q.restype = ct.c_int
-    lib.amx_gemm_q_swiglu.argtypes = (
-        [ct.c_int] * 4 + [ct.c_void_p] * 4 + [ct.c_int, ct.c_void_p] + [ct.c_int] * 3
-    )
-    lib.amx_gemm_q_swiglu.restype = ct.c_int
     lib.sub_front.argtypes = [ct.c_int] * 4 + [ct.c_void_p] * 8
     lib.sub_depthwise.argtypes = [ct.c_int] * 4 + [ct.c_void_p] * 5
     lib.sub_mask_silu.argtypes = [ct.c_int] * 3 + [ct.c_void_p] * 2
@@ -113,16 +111,6 @@ def kernel():
     return lib
 
 
-@lru_cache(maxsize=1)
-def int8():
-    """The compiled kernels if this CPU also has 8-bit tile products, else None."""
-    try:
-        flags = set(Path("/proc/cpuinfo").read_text().split())
-    except OSError:
-        return None
-    return kernel() if "amx_int8" in flags else None
-
-
 def enable():
     """Request tile state in this process. Call in each worker after fork."""
     lib = kernel()
@@ -133,8 +121,9 @@ _scratch = [torch.empty(0, dtype=torch.int16), torch.empty(0, dtype=torch.int16)
 
 
 def scratch(n, slot=0):
-    """Reusable limb buffer. Each worker process runs one product at a time; a fused
-    feed-forward keeps its second product's limbs in slot 1."""
+    """Reusable buffer for a product's split activations, in int16 units. Each worker
+    process runs one product at a time; a fused feed-forward keeps its second product's
+    activations in slot 1."""
     if _scratch[slot].numel() < n:
         _scratch[slot] = torch.empty(n, dtype=torch.int16)
     return _scratch[slot]
@@ -174,9 +163,9 @@ def split(weight):
 class AmxLinear(torch.nn.Module):
     """y = x W^T + b, optionally rotating 128-wide blocks of x first.
 
-    With `scales` (out x in / 128) of a 4-bit layer, the weight is stored as its
-    integers when it factors exactly, and a BF16 weight is stored as is with unit
-    scales. Otherwise it is stored as BF16 parts.
+    With `scales` (out x in / 128) of a 4-bit layer, the weight is stored as its 8-bit
+    integers and the product runs on 8-bit tiles. A weight that is exact in BF16 is
+    stored as is, with unit scales. Otherwise it is stored as BF16 parts.
     """
 
     def __init__(self, weight, bias, hadamard=0, scales=None):
@@ -186,7 +175,8 @@ class AmxLinear(torch.nn.Module):
             raise ValueError("Unsupported input width")
         weight = weight.float()
         self.in_features, self.out_features = k, n
-        # Activation limbs per product: 3, or 2 after reduce_precision.
+        # Activation parts per product, 8-bit digits or BF16 limbs: 3, or 2 after
+        # reduce_precision.
         self.limbs = 3
         self.padded = -(-n // 32) * 32
         pad = self.padded - n
@@ -195,21 +185,30 @@ class AmxLinear(torch.nn.Module):
             self.bias = torch.nn.functional.pad(bias.float(), (0, pad))
         self.hadamard = hadamard
         self.lib = kernel()
-        # Input stage folded into the limb split: 0 none, 1 RMS norm, 2 SiLU(x) * y.
-        self.mode, self.norm_weight, self.eps = 0, None, 0.0
+        # An RMS norm folded into the split of the activations.
+        self.norm_weight, self.eps = None, 0.0
+        self.scales, self.eight = None, False
         factored = factor(weight, scales)
-        self.scales = None
         if factored is not None:
             q, scales = factored
-            q = torch.nn.functional.pad(q, (0, 0, 0, pad)).bfloat16()
-            # Chunks of nc columns, each [K/128][N/16][K step][16][2] in read order.
-            self.nc = chunk(k)
-            self.packed = torch.cat([
-                c.reshape(-1, 16, k // 128, 4, 16, 2).permute(2, 0, 3, 4, 1, 5).flatten()
-                for c in q.split(self.nc)
-            ]).view(torch.int16)
+            q = torch.nn.functional.pad(q, (0, 0, 0, pad))
             # [K/128][N]: one group's scales for 32 columns are contiguous.
             self.scales = torch.nn.functional.pad(scales.float(), (0, 0, 0, pad)).t().contiguous()
+            self.eight = bool((q == q.round()).all()) and q.abs().max().item() <= 8
+            if self.eight:
+                # Chunks of nc columns in the read order of amx8.cpp.
+                self.nc = NC
+                self.packed = torch.cat([
+                    c.view(-1, 2, 16, k // 128, 2, 4, 16).permute(3, 0, 4, 1, 6, 2, 5).flatten()
+                    for c in q.to(torch.int8).split(self.nc)
+                ])
+                return
+            # Chunks of nc columns, each [K/128][N/16][K step][16][2] in read order.
+            self.nc = NC // 2 if k > WIDE else NC
+            self.packed = torch.cat([
+                c.reshape(-1, 16, k // 128, 4, 16, 2).permute(2, 0, 3, 4, 1, 5).flatten()
+                for c in q.bfloat16().split(self.nc)
+            ]).view(torch.int16)
             return
         parts = split(weight)
         if parts is None:
@@ -227,33 +226,35 @@ class AmxLinear(torch.nn.Module):
 
     def absorb_norm(self, norm):
         """Apply an RMS norm module to each input row before the product."""
-        if self.in_features % 64:
-            raise ValueError("Unsupported input width")
-        self.mode = 1
+        if not self.eight:
+            raise ValueError("Only 8-bit products take a norm")
         self.norm_weight = norm.weight.detach().float().contiguous()
         self.eps = float(norm.variance_epsilon)
-
-    def absorb_swiglu(self):
-        """Take rows (gate, up) of twice the input width and multiply SiLU(gate) * up."""
-        self.mode = 2
 
     def forward(self, x):
         return self.product(*self.split(x))
 
+    def room(self, mp, slot=0):
+        """Scratch for the split activations of mp rows."""
+        n = self.limbs * mp * self.in_features
+        if self.eight:
+            # One byte per digit, then one FP32 unit per row and group.
+            n = n // 2 + 2 * mp * (self.in_features // GROUP)
+        return scratch(n, slot)
+
     def split(self, x):
-        """Limbs of the input rows: (limbs, rows, padded rows, leading shape)."""
+        """Limbs or digits of the input rows: (them, rows, padded rows, leading shape)."""
         shape = x.shape[:-1]
         k = self.in_features
-        rows = x.reshape(-1, 2 * k if self.mode == 2 else k)
+        rows = x.reshape(-1, k)
         if rows.stride(1) != 1 or x.dtype != torch.float32:
             rows = rows.float().contiguous()
         m = rows.shape[0]
         mp = -(-m // 16) * 16
-        limbs = scratch(self.limbs * mp * k)
-        if self.mode:
-            ok = self.lib.amx_prep_ex(
-                m, mp, k, rows.stride(0), int(self.hadamard > 1), self.mode, self.limbs,
-                rows.data_ptr(),
+        limbs = self.room(mp)
+        if self.eight:
+            ok = self.lib.amx8_prep(
+                m, mp, k, rows.stride(0), int(self.hadamard > 1), self.limbs, rows.data_ptr(),
                 self.norm_weight.data_ptr() if self.norm_weight is not None else None,
                 self.eps, limbs.data_ptr(),
             )
@@ -267,13 +268,13 @@ class AmxLinear(torch.nn.Module):
         return limbs, m, mp, shape
 
     def product(self, limbs, m, mp, shape):
-        """y from the limbs of its input rows."""
+        """y from the split activations of its input rows."""
         k = self.in_features
         out = torch.empty(mp, self.padded)
         bias = self.bias.data_ptr() if self.bias is not None else None
-        ok = True
         if self.scales is not None:
-            ok = self.lib.amx_gemm_q(
+            product = self.lib.amx8_gemm if self.eight else self.lib.amx_gemm_q
+            ok = product(
                 mp, self.padded, k, limbs.data_ptr(), self.packed.data_ptr(),
                 self.scales.data_ptr(), bias, out.data_ptr(), self.nc, self.limbs,
             )
@@ -359,7 +360,9 @@ class TapConv(torch.nn.Module):
         b, c = padded.shape[0], self.channels
         m = b * frames
         mp = -(-m // 16) * 16
-        limbs = scratch(self.linear.limbs * mp * c * self.taps)
+        if self.linear.eight:
+            raise RuntimeError("Time convolutions run on BF16 tiles")
+        limbs = self.linear.room(mp)
         if not self.linear.lib.amx_prep_taps(
             m, mp, c, self.taps, self.dilation * c, frames, padded.shape[1],
             self.linear.limbs, padded.data_ptr(), limbs.data_ptr(),
@@ -466,12 +469,12 @@ class BoundaryHead(torch.nn.Module):
 
 
 def reduce_precision(model):
-    """Run AMX products with single-part weights on two activation limbs.
+    """Run AMX products with 4-bit or single-part BF16 weights on two activation parts.
 
-    Opt-in. Each activation keeps a 16-bit significand instead of FP32's 24 bits, so
-    results no longer track an FP32 product, in exchange for a third fewer tile
-    products. Products with two-part BF16 weights keep three limbs. Returns the
-    number of products changed.
+    Opt-in. Activations keep two 8-bit digits of fixed point (4-bit weights) or a 16-bit
+    significand (BF16 weights) instead of FP32's 24 bits, so results no longer track an
+    FP32 product, in exchange for a third fewer tile products. Products with two-part
+    BF16 weights keep three limbs. Returns the number of products changed.
     """
     changed = 0
     for module in model.modules():
@@ -499,46 +502,37 @@ class FeedForward(torch.nn.Module):
         scales = torch.cat([gate.scales, up.scales])
         self.down = down
         self.act_fn = original.act_fn
+        # With the SwiGLU in the first product's epilogue, its gate and up columns are
+        # interleaved in 16-column blocks and its output is the second's digits.
         self.fused = (
             isinstance(down, AmxLinear)
-            and down.mode == 0
+            and down.eight
+            and down.norm_weight is None
             and down.in_features == self.width
             and (isinstance(self.act_fn, torch.nn.SiLU) or type(self.act_fn).__name__ == "SiLUActivation")
         )
-        # With the SwiGLU in the first product's epilogue, its gate and up columns
-        # are interleaved in 16-column blocks and its output is the second's limbs.
-        self.direct = (
-            self.fused
-            and down.scales is not None
-            and self.width % 128 == 0
-            and chunk(weight.shape[1]) % 256 == 0
-            and factor(weight.float(), scales) is not None
-        )
-        if self.direct:
+        if self.fused:
             order = torch.arange(2 * self.width).view(2, -1, 16).transpose(0, 1).flatten()
             weight, scales = weight[order], scales[order]
             bias = bias[order] if bias is not None else None
         self.gate_up = AmxLinear(weight, bias, gate.hadamard_block, scales)
-        if self.fused:
-            down.absorb_swiglu()
+        if self.fused and not self.gate_up.eight:
+            raise ValueError("Expected 4-bit weights")
 
     def forward(self, x):
-        if self.direct:
-            up = self.gate_up
-            limbs, m, mp, shape = up.split(x)
-            mid = scratch(self.down.limbs * mp * self.width, 1)
-            ok = up.lib.amx_gemm_q_swiglu(
-                m, mp, up.padded, up.in_features, limbs.data_ptr(), up.packed.data_ptr(),
-                up.scales.data_ptr(), up.bias.data_ptr() if up.bias is not None else None,
-                int(self.down.hadamard > 1), mid.data_ptr(), up.nc, up.limbs,
-                self.down.limbs,
-            )
-            if not ok:
-                raise RuntimeError("AMX kernel rejected its inputs")
-            return self.down.product(mid, m, mp, shape)
-        both = self.gate_up(x)
+        first, down = self.gate_up, self.down
         if self.fused:
-            return self.down(both)
+            digits, m, mp, shape = first.split(x)
+            mid = down.room(mp, 1)
+            if first.limbs != down.limbs or not first.lib.amx8_swiglu(
+                m, mp, first.padded, first.in_features, digits.data_ptr(),
+                first.packed.data_ptr(), first.scales.data_ptr(),
+                first.bias.data_ptr() if first.bias is not None else None,
+                int(down.hadamard > 1), mid.data_ptr(), first.nc, first.limbs,
+            ):
+                raise RuntimeError("AMX kernel rejected its inputs")
+            return down.product(mid, m, mp, shape)
+        both = first(x)
         gate, up = both[..., : self.width], both[..., self.width :]
         # The stock module computes act_fn(gate) * up. Reuse the product's storage.
         if isinstance(self.act_fn, torch.nn.SiLU) or type(self.act_fn).__name__ == "SiLUActivation":
@@ -546,7 +540,7 @@ class FeedForward(torch.nn.Module):
         else:
             gate.copy_(self.act_fn(gate))
         gate.mul_(up)
-        return self.down(gate)
+        return down(gate)
 
 
 class Shared:

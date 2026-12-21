@@ -180,7 +180,7 @@ class Q4Linear(torch.nn.Module):
             from . import _amx
 
             self.vnni = pack_vnni(packed, self.scales)
-            self.tiles = _amx.int8()
+            self.tiles = _amx.kernel()
         # More than ROWS rows (TILE_ROWS with 8-bit tiles): `wide` if given (exact
         # weights on AMX), else `dense`.
         self.wide = wide
