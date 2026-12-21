@@ -145,15 +145,46 @@ void prep(int M, int Mp, int K, long ldx, int rotate, const float* x, const floa
   }
 }
 
-// One group of a 16-row, 32-column block, added to c (or to bias when `first`).
+// The digit sums of one group of a 16-row, 32-column block, still to be scaled and added
+// to c: t[2 * l + h] holds digit l of column half h.
+struct Sums {
+  const int32_t (*t)[16][16];
+  const float *unit, *s, *bias;
+  float* c;
+  bool first;
+};
+
+// Rows I % 16 to J of column half I / 16: c = unit * s * sum + c, or + bias for the
+// first group. The digit sums combine exactly in 32 bits, as each is below 2^17.
+template <int D, int I, int J>
+inline __attribute__((always_inline)) void finish(const Sums& p, size_t ldc) {
+  const int h = I / 16;
+  const __m512 s = _mm512_loadu_ps(p.s + 16 * h);
+  const __m512 bias = p.first && p.bias ? _mm512_loadu_ps(p.bias + 16 * h) : _mm512_setzero_ps();
+#pragma GCC unroll 8
+  for (int r = I % 16; r < I % 16 + J - I; ++r) {
+    const __m512i lo = _mm512_add_epi32(_mm512_slli_epi32(_mm512_load_si512(p.t[2 + h][r]), 8),
+                                        _mm512_load_si512(p.t[h][r]));
+    __m512 v = _mm512_cvtepi32_ps(lo);
+    if (D == 3)
+      v = _mm512_fmadd_ps(_mm512_cvtepi32_ps(_mm512_load_si512(p.t[2 * D - 2 + h][r])),
+                          _mm512_set1_ps(65536.0f), v);
+    float* at = p.c + r * ldc + 16 * h;
+    const __m512 prior = p.first ? bias : _mm512_loadu_ps(at);
+    _mm512_storeu_ps(at, _mm512_fmadd_ps(v, _mm512_mul_ps(s, _mm512_set1_ps(p.unit[r])), prior));
+  }
+}
+
+// Digit sums of one group of a 16-row, 32-column block into t, while finishing the
+// group before it. A tile product takes 16 cycles and its result 52, so the core would
+// wait on these sums to scale them. Scaling the previous ones between the products
+// fills that time.
 // a: the group's activation tiles. b: its weights for these columns, [2 k steps]
 // [2 halves of 16 columns][16][64]. Also issues `ahead` L2 prefetches from *pf, up to
 // end, per k step.
 template <int D>
-inline void group(const int8_t* a, const float* unit, const int8_t* b, const float* s,
-                  const float* bias, bool first, float* c, size_t ldc, const char*& pf,
-                  const char* end, int ahead) {
-  alignas(64) int32_t t[2 * D][16][16];
+inline void group(const int8_t* a, const int8_t* b, int32_t (*t)[16][16], const Sums* before,
+                  size_t ldc, const char*& pf, const char* end, int ahead) {
   _tile_zero(0);
   _tile_zero(1);
   _tile_zero(2);
@@ -162,50 +193,54 @@ inline void group(const int8_t* a, const float* unit, const int8_t* b, const flo
     _tile_zero(4);
     _tile_zero(5);
   }
-  for (int k = 0; k < 2; ++k) {
-    for (int i = 0; i < ahead && pf < end; ++i, pf += 64) _mm_prefetch(pf, _MM_HINT_T1);
-    const int8_t* ak = a + k * D * 1024;
-    const int8_t* bk = b + k * 2048;
-    // Six sums leave one tile for each operand. This order loads seven for six products.
-    _tile_loadd(6, ak, 64);
-    _tile_loadd(7, bk, 64);
-    _tile_dpbssd(0, 6, 7);
-    _tile_loadd(7, bk + 1024, 64);
-    _tile_dpbssd(1, 6, 7);
-    _tile_loadd(6, ak + 1024, 64);
-    _tile_dpbssd(3, 6, 7);
-    _tile_loadd(7, bk, 64);
-    _tile_dpbssd(2, 6, 7);
-    if (D == 3) {
-      _tile_loadd(6, ak + 2048, 64);
-      _tile_dpbssd(4, 6, 7);
-      _tile_loadd(7, bk + 1024, 64);
-      _tile_dpbssd(5, 6, 7);
-    }
+  // Six sums leave one tile for each operand. This order loads seven for six products.
+  for (int i = 0; i < ahead && pf < end; ++i, pf += 64) _mm_prefetch(pf, _MM_HINT_T1);
+  _tile_loadd(6, a, 64);
+  _tile_loadd(7, b, 64);
+  _tile_dpbssd(0, 6, 7);
+  _tile_loadd(7, b + 1024, 64);
+  _tile_dpbssd(1, 6, 7);
+  _tile_loadd(6, a + 1024, 64);
+  _tile_dpbssd(3, 6, 7);
+  if (before) finish<D, 0, 8>(*before, ldc);
+  _tile_loadd(7, b, 64);
+  _tile_dpbssd(2, 6, 7);
+  if (D == 3) {
+    _tile_loadd(6, a + 2048, 64);
+    _tile_dpbssd(4, 6, 7);
+    _tile_loadd(7, b + 1024, 64);
+    _tile_dpbssd(5, 6, 7);
   }
+  if (before) finish<D, 8, 16>(*before, ldc);
+  a += D * 1024;
+  b += 2048;
+  for (int i = 0; i < ahead && pf < end; ++i, pf += 64) _mm_prefetch(pf, _MM_HINT_T1);
+  _tile_loadd(6, a, 64);
+  _tile_loadd(7, b, 64);
+  _tile_dpbssd(0, 6, 7);
+  _tile_loadd(7, b + 1024, 64);
+  _tile_dpbssd(1, 6, 7);
+  _tile_loadd(6, a + 1024, 64);
+  _tile_dpbssd(3, 6, 7);
+  if (before) finish<D, 16, 24>(*before, ldc);
   _tile_stored(0, t[0], 64);
+  _tile_loadd(7, b, 64);
+  _tile_dpbssd(2, 6, 7);
   _tile_stored(1, t[1], 64);
+  if (D == 3) {
+    _tile_loadd(6, a + 2048, 64);
+    _tile_dpbssd(4, 6, 7);
+    _tile_stored(3, t[3], 64);
+    _tile_loadd(7, b + 1024, 64);
+    _tile_dpbssd(5, 6, 7);
+  }
+  if (before) finish<D, 24, 32>(*before, ldc);
   _tile_stored(2, t[2], 64);
-  _tile_stored(3, t[3], 64);
   if (D == 3) {
     _tile_stored(4, t[2 * D - 2], 64);
     _tile_stored(5, t[2 * D - 1], 64);
-  }
-  for (int h = 0; h < 2; ++h) {
-    const __m512 sv = _mm512_loadu_ps(s + 16 * h);
-    const __m512 bv = first && bias ? _mm512_loadu_ps(bias + 16 * h) : _mm512_setzero_ps();
-    for (int r = 0; r < 16; ++r) {
-      // Exact in 32 bits: a digit's sum is below 2^17.
-      const __m512i lo = _mm512_add_epi32(_mm512_slli_epi32(_mm512_load_si512(t[2 + h][r]), 8),
-                                          _mm512_load_si512(t[h][r]));
-      __m512 v = _mm512_cvtepi32_ps(lo);
-      if (D == 3)
-        v = _mm512_fmadd_ps(_mm512_cvtepi32_ps(_mm512_load_si512(t[2 * D - 2 + h][r])),
-                            _mm512_set1_ps(65536.0f), v);
-      float* at = c + (size_t)r * ldc + 16 * h;
-      const __m512 prior = first ? bv : _mm512_loadu_ps(at);
-      _mm512_storeu_ps(at, _mm512_fmadd_ps(v, _mm512_mul_ps(sv, _mm512_set1_ps(unit[r])), prior));
-    }
+  } else {
+    _tile_stored(3, t[3], 64);
   }
 }
 
@@ -227,12 +262,22 @@ struct Chunk {
   template <int D>
   void rows(const Input& in, int m, int N, const float* S, const float* bias, float* c,
             size_t ldc) {
+    alignas(64) int32_t t[2][2 * D][16][16];
+    Sums last;
+    const Sums* before = nullptr;
+    int i = 0;
     for (int g = 0; g < in.G; ++g)
-      for (int n = n0; n < n1; n += 32)
-        group<D>(in.digit(m, g), in.units(m, g),
-                 at + (size_t)g * (n1 - n0) * 128 + (size_t)(n - n0) * 128,
-                 S + (size_t)g * N + n, bias ? bias + n : nullptr, g == 0, c + (n - n0), ldc, pf,
-                 end, ahead);
+      for (int n = n0; n < n1; n += 32, i ^= 1) {
+        group<D>(in.digit(m, g), at + (size_t)g * (n1 - n0) * 128 + (size_t)(n - n0) * 128, t[i],
+                 before, ldc, pf, end, ahead);
+        last = {t[i], in.units(m, g), S + (size_t)g * N + n, bias ? bias + n : nullptr,
+                c + (n - n0), g == 0};
+        before = &last;
+      }
+    finish<D, 0, 8>(last, ldc);
+    finish<D, 8, 16>(last, ldc);
+    finish<D, 16, 24>(last, ldc);
+    finish<D, 24, 32>(last, ldc);
   }
 };
 
